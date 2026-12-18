@@ -1570,7 +1570,31 @@ struct OpenerExclusiveState {
     locked: bool,
     // Kept even if shared restoration fails: all checkpoint contenders must
     // acquire this barrier before relinquishing their own shared registration.
-    _transition: File,
+    transition: File,
+}
+
+// A sibling thread can fork while we hold these locks. Closing our copy
+// alone leaves the child holding the same open file description until exec.
+#[allow(clippy::incompatible_msrv)]
+fn unlock_opener(file: &File) {
+    if let Err(error) = file.unlock() {
+        tracing::warn!(%error, "Database opener unlock failed during teardown");
+    }
+}
+
+impl Drop for OpenerLeaseState {
+    fn drop(&mut self) {
+        if let Some(shared) = &self.shared {
+            unlock_opener(shared);
+        }
+        // A failed restoration keeps the barrier until the final owner exits.
+        if let Some(exclusive) = &self.exclusive {
+            if exclusive.locked {
+                unlock_opener(&exclusive.file);
+            }
+            unlock_opener(&exclusive.transition);
+        }
+    }
 }
 
 /// A sole-opener hold that restores shared protection even when simply dropped.
@@ -1599,6 +1623,7 @@ impl OpenerLeaseState {
         })?;
         let exclusive = self.exclusive.take().expect("retained exclusive state");
         self.shared = Some(exclusive.file);
+        unlock_opener(&exclusive.transition);
         Ok(())
     }
 }
@@ -1711,7 +1736,7 @@ impl DatabaseOpenerLease {
         state.exclusive = Some(OpenerExclusiveState {
             file,
             locked: true,
-            _transition: transition,
+            transition,
         });
         let exclusive = state.exclusive.as_mut()?;
         if let Err(error) = exclusive.file.unlock() {
@@ -41377,6 +41402,34 @@ transitions:
         assert!(first.is_registered());
     }
 
+    #[test]
+    fn opener_lease_releases_inherited_descriptors_before_replacement() {
+        let temp = TempDir::new().unwrap();
+        let db_path = temp.path().join("beads.db");
+        let mut lease = DatabaseOpenerLease::register(&db_path).unwrap();
+        let hold = lease.try_exclusive().unwrap();
+        // A parallel fork inherits both descriptors until exec. Undo can
+        // start before then, immediately after apply drops its exclusion.
+        let inherited = {
+            let state = lease.state.lock().unwrap();
+            let exclusive = state.exclusive.as_ref().unwrap();
+            let inherited = (
+                exclusive.file.try_clone().unwrap(),
+                exclusive.transition.try_clone().unwrap(),
+            );
+            drop(state);
+            inherited
+        };
+        drop(hold);
+        drop(lease);
+        let mut next = DatabaseOpenerLease::register(&db_path).unwrap();
+        let replacement = next
+            .try_exclusive()
+            .expect("released apply must not veto undo");
+        drop(inherited);
+        next.release_exclusive(replacement).unwrap();
+    }
+
     /// A newcomer waits out an in-flight exclusive hold instead of opening a
     /// database whose WAL is being reset, then registers once it is released.
     #[test]
@@ -41540,13 +41593,15 @@ transitions:
         let hold = lease.try_exclusive().unwrap();
         // An external lock user that does not implement our transition protocol
         // can contend during restoration. Use real locks to exercise this error.
-        {
+        let inherited = {
             let mut state = lease.state.lock().unwrap();
             let exclusive = state.exclusive.as_mut().unwrap();
             exclusive.file.unlock().unwrap();
             exclusive.locked = false;
+            let inherited = exclusive.transition.try_clone().unwrap();
             drop(state);
-        }
+            inherited
+        };
         let external =
             open_lock_sidecar(&database_opener_lease_path(&db_path).unwrap(), "test peer").unwrap();
         external.try_lock().unwrap();
@@ -41561,6 +41616,7 @@ transitions:
         let hold = peer
             .try_exclusive()
             .expect("barrier released only at lease teardown");
+        drop(inherited);
         peer.release_exclusive(hold).unwrap();
         assert!(peer.is_registered());
     }

@@ -86,6 +86,14 @@ impl crate::franken_sync::wal_index::RecoveryLock {
         target_os = "macos",
         target_os = "ios"
     ))]
+    const SQLITE_RANGE: (libc::off_t, libc::off_t) = (0x4000_0000, 512);
+
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "android",
+        target_os = "macos",
+        target_os = "ios"
+    ))]
     #[allow(unsafe_code)]
     pub(crate) fn acquire(file: File) -> Result<Self, TryLockError> {
         use std::os::fd::AsRawFd;
@@ -93,8 +101,8 @@ impl crate::franken_sync::wal_index::RecoveryLock {
         let lock = libc::flock {
             l_type: libc::c_short::try_from(libc::F_WRLCK).unwrap_or(1),
             l_whence: libc::c_short::try_from(libc::SEEK_SET).unwrap_or(0),
-            l_start: 0x4000_0000,
-            l_len: 512,
+            l_start: Self::SQLITE_RANGE.0,
+            l_len: Self::SQLITE_RANGE.1,
             l_pid: 0,
         };
         // SAFETY: file owns a live descriptor and lock is a fully initialized
@@ -137,6 +145,21 @@ impl crate::franken_sync::wal_index::RecoveryLock {
             std::io::ErrorKind::Unsupported,
             "WAL-index quarantine is not supported on this platform",
         )))
+    }
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+))]
+impl Drop for crate::franken_sync::wal_index::RecoveryLock {
+    fn drop(&mut self) {
+        // Close alone can leave a forked child excluding the next replacement.
+        if let Err(error) = unlock_ofd_range(&self.file, Self::SQLITE_RANGE) {
+            tracing::warn!(%error, "Database recovery unlock failed during teardown");
+        }
     }
 }
 
@@ -196,15 +219,26 @@ pub fn try_lock_database_inode(file: &File) -> Result<(), TryLockError> {
     target_os = "macos",
     target_os = "ios"
 ))]
-#[allow(unsafe_code)]
 pub fn unlock_database_inode(file: &File) -> std::io::Result<()> {
+    let offset = libc::off_t::try_from(DATABASE_INODE_LOCK_OFFSET).unwrap_or(libc::off_t::MAX - 1);
+    unlock_ofd_range(file, (offset, 1))
+}
+
+#[cfg(any(
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos",
+    target_os = "ios"
+))]
+#[allow(unsafe_code)]
+fn unlock_ofd_range(file: &File, (start, len): (libc::off_t, libc::off_t)) -> std::io::Result<()> {
     use std::os::fd::AsRawFd;
 
     let unlock = libc::flock {
         l_type: libc::c_short::try_from(libc::F_UNLCK).unwrap_or(2),
         l_whence: libc::c_short::try_from(libc::SEEK_SET).unwrap_or(0),
-        l_start: libc::off_t::try_from(DATABASE_INODE_LOCK_OFFSET).unwrap_or(libc::off_t::MAX - 1),
-        l_len: 1,
+        l_start: start,
+        l_len: len,
         // Required to be zero for open-file-description locks.
         l_pid: 0,
     };
@@ -540,6 +574,7 @@ mod tests {
             RecoveryLock::acquire(open()),
             Err(TryLockError::WouldBlock)
         ));
+        let inherited = first.file.try_clone().unwrap();
         // Opening and closing an unrelated descriptor cannot drop the OFD lock.
         drop(open());
         assert!(matches!(
@@ -548,6 +583,7 @@ mod tests {
         ));
         drop(first);
         assert!(RecoveryLock::acquire(open()).is_ok());
+        drop(inherited);
     }
 
     #[cfg(any(

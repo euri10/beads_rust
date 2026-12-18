@@ -28,8 +28,8 @@ use super::FrankenError;
 
 /// Owns a SQLite-compatible exclusive main-file range lock. Its platform
 /// constructor lives in sync::db_inode_lock, the existing syscall boundary.
-/// Closing this owned descriptor or handle releases its lock; unrelated closes
-/// do not. Unix uses an OFD lock and Windows uses a mandatory byte-range lock.
+/// On Unix, drop explicitly releases the OFD lock even if a forked child
+/// inherited the descriptor. Windows uses a mandatory byte-range lock.
 #[derive(Debug)]
 pub struct RecoveryLock {
     pub(crate) file: File,
