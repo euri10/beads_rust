@@ -30,6 +30,7 @@ use beads_rust::sync::{
     ExportConfig, ImportConfig, PreflightCheckStatus, preflight_export, preflight_import,
 };
 use common::cli::{BrWorkspace, run_br};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
 use std::io::Write;
@@ -644,7 +645,23 @@ fn cli_import_salvages_one_malformed_record_with_durable_receipt() {
     let salvage = receipt
         .get("salvage")
         .expect("salvage receipt must be present");
+    let recovered = format!("{first}\n");
+    assert_eq!(
+        salvage["original_raw_sha256"],
+        beads_rust::util::hex_encode(&Sha256::digest(&corrupted))
+    );
+    assert_eq!(
+        salvage["recovered_raw_sha256"],
+        beads_rust::util::hex_encode(&Sha256::digest(&recovered))
+    );
     assert_eq!(salvage["valid_records"], 1);
+    assert_eq!(
+        salvage["rejected_records"]
+            .as_array()
+            .expect("rejections")
+            .len(),
+        1
+    );
     assert_eq!(salvage["rejected_records"][0]["line"], 2);
     assert_eq!(salvage["database_records_requiring_export"], 1);
     assert_eq!(salvage["needs_flush_set"], true);
@@ -664,7 +681,7 @@ fn cli_import_salvages_one_malformed_record_with_durable_receipt() {
     );
     assert_eq!(
         fs::read_to_string(&jsonl_path).expect("read recovered JSONL"),
-        format!("{first}\n")
+        recovered
     );
 
     let list = run_br(&workspace, ["--json", "list"], "list_after_salvage");
@@ -688,11 +705,33 @@ fn cli_import_salvages_one_malformed_record_with_durable_receipt() {
         serde_json::from_str(&status.stdout).expect("parse sync status");
     assert_eq!(status_json["db_newer"], true);
     assert_eq!(status_json["coverage_drift"], true);
+    assert_eq!(status_json["coverage"]["db_exportable_issues"], 2);
+    assert_eq!(status_json["coverage"]["jsonl_unique_ids"], 1);
 
+    // #548: needs_flush records drift, but cannot authorize republishing
+    // clean omissions. Only an explicit merge should restore this row.
     let flush = run_br(&workspace, ["sync", "--flush-only"], "flush_after_salvage");
+    assert_eq!(flush.status.code(), Some(6), "{}", flush.stderr);
+    assert!(
+        flush.stderr.contains("republish rows omitted"),
+        "{}",
+        flush.stderr
+    );
+    assert_eq!(
+        fs::read_to_string(&jsonl_path).expect("read after refused flush"),
+        recovered
+    );
+
+    let merge = run_br(&workspace, ["sync", "--merge"], "merge_after_salvage");
+    assert!(merge.status.success(), "{}", merge.stderr);
+    assert_eq!(
+        fs::read_to_string(&jsonl_path).expect("read merged JSONL"),
+        original
+    );
+    let flush = run_br(&workspace, ["sync", "--flush-only"], "flush_after_merge");
     assert!(
         flush.status.success(),
-        "ordinary flush could not restore salvaged coverage: {}",
+        "ordinary flush failed after reconciling salvaged coverage: {}",
         flush.stderr
     );
     assert_eq!(
@@ -704,6 +743,27 @@ fn cli_import_salvages_one_malformed_record_with_durable_receipt() {
         corrupted.as_bytes(),
         "later export must not rotate or rewrite the protected salvage backup"
     );
+}
+
+#[test]
+fn cli_import_salvage_directs_operator_to_review_and_merge_omissions() {
+    let workspace = setup_workspace_with_issues();
+    let path = workspace.root.join(".beads/issues.jsonl");
+    let original = fs::read_to_string(&path).expect("read exported issues");
+    fs::write(&path, format!("{}invalid\n", original.trim_end())).expect("damage last row");
+
+    let import = run_br(
+        &workspace,
+        ["sync", "--import-only", "--skip-invalid-records"],
+        "salvage_guidance",
+    );
+    assert!(import.status.success(), "{}", import.stderr);
+    assert!(
+        import.stdout.contains("Review") && import.stdout.contains("br sync --merge"),
+        "{}",
+        import.stdout
+    );
+    assert!(!import.stdout.contains("--flush-only"));
 }
 
 /// The opt-in is not permission to erase an entirely invalid source.

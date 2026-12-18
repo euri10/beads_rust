@@ -4116,7 +4116,7 @@ fn execute_import(
             salvage.needs_flush_set = true;
             warn!(
                 records_requiring_export,
-                "JSONL salvage preserved database records absent from the recovered source; a full export is required"
+                "JSONL salvage preserved database records absent from the recovered source"
             );
         }
     }
@@ -4329,9 +4329,8 @@ fn execute_import(
                 ));
             }
             if salvage.needs_flush_set {
-                ctx.warning(&format!(
-                    "{} preserved database record(s) require `br sync --flush-only` to restore JSONL coverage",
-                    salvage.database_records_requiring_export
+                ctx.warning(&salvage_follow_up(
+                    salvage.database_records_requiring_export,
                 ));
             }
         }
@@ -4413,8 +4412,8 @@ fn execute_import(
             }
             if salvage.needs_flush_set {
                 println!(
-                    "  Follow-up: {} preserved database record(s) require `br sync --flush-only`",
-                    salvage.database_records_requiring_export
+                    "  Follow-up: {}",
+                    salvage_follow_up(salvage.database_records_requiring_export)
                 );
             }
         }
@@ -4425,6 +4424,12 @@ fn execute_import(
     }
 
     Ok(published_salvage_source)
+}
+
+fn salvage_follow_up(count: usize) -> String {
+    format!(
+        "Review {count} preserved database record(s) missing from the recovered JSONL before running `br sync --merge`"
+    )
 }
 
 /// Human-readable lines for newer JSONL rows the workflow policy kept out

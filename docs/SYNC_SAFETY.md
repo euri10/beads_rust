@@ -641,7 +641,10 @@ generation.
 The recovery is additive and rejects `--force`, `--rebuild`, and
 `--rename-prefix`. If the database preserves valid records absent from the
 cleaned JSONL, the receipt reports `database_records_requiring_export`, sets
-`needs_flush`, and a normal `br sync --flush-only` restores full JSONL coverage.
+`needs_flush`, and leaves the database rows intact. The imported omission
+guard still blocks a full flush that would republish clean rows. Review the
+rejected lines and any other omissions against the backup, then use
+`br sync --merge` to reconcile the database and the cleaned JSONL.
 
 **When to use --force:**
 - After a deliberate database reset
