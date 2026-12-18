@@ -48,6 +48,9 @@ PREFIX = [BR, "--db", str(DB)] if EXPLICIT else [BR]
 LATCH = "automatic WAL index recovery already failed for this exact database family"
 EVIDENCE = {}
 CREATE_AFTER = ("create", "after", "-t", "task", "-p", "3", "--json")
+# Reads are observational (#585). A flush of the clean seed requests writable
+# startup without adding issues or changing any durable payload on success.
+RECOVER = ("sync", "--flush-only", "--json")
 
 
 def run(*args):
@@ -115,6 +118,30 @@ print(json.dumps(result))
     }
 
 
+def damage_index_checksums():
+    # GH #555: the stock reader's checksummed empty index is valid. Only
+    # damage the checksums in this disposable fixture, after its last SELECT.
+    # Use another process so closing -shm cannot drop the reader's POSIX locks.
+    expected = protected_family()
+    shm = str(DB) + "-shm"
+    index, mode = expected[shm]
+    assert len(index) >= 136 and index[:48] == index[48:96]
+    damaged = bytearray(index)
+    for offset in (40, 88):
+        damaged[offset] ^= 1
+    subprocess.run(
+        [sys.executable, "-I", "-S", "-c", """
+import sys
+with open(sys.argv[1], "r+b") as index:
+    index.write(sys.stdin.buffer.read())
+""", shm],
+        input=damaged[:96], env=ENV, timeout=45, check=True,
+    )
+    expected[shm] = (bytes(damaged), mode)
+    assert protected_family() == expected, "fixture changed more than the index checksums"
+    return expected
+
+
 @contextmanager
 def stock_reader():
     uri = DB.as_uri() + "?mode=ro"
@@ -164,6 +191,10 @@ def failures():
     return sorted((BEADS / ".br_recovery/schema-migrations").glob("*/recovery-failed.json"))
 
 
+def completions():
+    return set((BEADS / ".br_recovery/schema-migrations").glob("*/recovery-complete.json"))
+
+
 def remember_evidence(paths, expected_index):
     for path in paths:
         receipt = json.loads(path.read_text())
@@ -189,13 +220,13 @@ def assert_evidence_retained():
         assert path.read_bytes() == original, ("recovery evidence modified or pruned", path)
 
 
-def fanout():
+def fanout(*args):
     # A barrier, not sleeps, starts four distinct CLI processes together.
     barrier = threading.Barrier(4)
 
     def attempt(_):
         barrier.wait(timeout=10)
-        return run("list", "--json")
+        return run(*args)
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
         return list(pool.map(attempt, range(4)))
@@ -208,16 +239,21 @@ seed_id = seed["id"]
 success("list", "--json")
 rounds = 3 if CASE == "concurrent" else 1
 for iteration in range(rounds):
-    # Exactly the reporter's sequence: a stock read-only SQLite connection,
-    # a completed SELECT, one or more completed br opens, then reader.close()
-    # before the next br process is even started. No timing-based release.
+    # Preserve the original sequence on the pre-#555 negative control.
     with stock_reader():
-        before = protected_family()
+        old_failures = set(failures())
+        old_completions = completions()
+        if EXPECT_LATCH:
+            before = protected_family()
+        else:
+            listed = listed_issues(success("list", "--json"))
+            assert [issue["id"] for issue in listed] == [seed_id]
+            assert set(failures()) == old_failures and completions() == old_completions
+            before = damage_index_checksums()
         wal = before[str(DB) + "-wal"][0]
         assert len(wal) == 32, "the index-only recovery fast path must be exercised"
         original_index = before[str(DB) + "-shm"][0]
-        old_failures = set(failures())
-        busy = run("list", "--json")
+        busy = run("list", "--json") if EXPECT_LATCH else run(*RECOVER)
         assert busy.returncode == 2, ("first busy attempt", busy.returncode, text(busy))
         assert "database is busy (recovery in progress)" in text(busy), text(busy)
         created = set(failures()) - old_failures
@@ -228,12 +264,12 @@ for iteration in range(rounds):
         remember_evidence(created, original_index)
         if not EXPECT_LATCH:
             if CASE == "concurrent":
-                for result in fanout():
+                for result in fanout(*RECOVER):
                     contention(result)
             else:
                 # A second busy attempt over unchanged bytes is also eligible;
                 # no unbounded internal retry loop or manual repair is involved.
-                contention(run("list", "--json"))
+                contention(run(*RECOVER))
             remember_evidence(set(failures()) - old_failures, original_index)
             if iteration == rounds - 1:
                 # The mutation must stop at the same single failed startup
@@ -249,6 +285,7 @@ for iteration in range(rounds):
                     create_failures,
                 )
                 remember_evidence(create_failures, original_index)
+        assert completions() == old_completions, "recovery completed under the reader"
         assert protected_family() == before, "a busy recovery changed the original family"
     assert protected_family() == before, "reader exit must leave the same witnessed bytes"
 
@@ -272,8 +309,19 @@ for iteration in range(rounds):
     if CASE == "concurrent":
         # Race the FIRST successful recovery after the holder exits, then
         # repeat fresh-process waves. All-busy waves are not proof of progress.
+        attempts = fanout(*RECOVER)
+        assert any(result.returncode == 0 for result in attempts), [text(r) for r in attempts]
+        for result in attempts:
+            if result.returncode != 0:
+                contention(result)
+    else:
+        success(*RECOVER)
+    completed = completions() - old_completions
+    assert len(completed) == 1, ("expected one successful recovery after release", completed)
+
+    if CASE == "concurrent":
         for _ in range(3):
-            results = fanout()
+            results = fanout("list", "--json")
             assert any(result.returncode == 0 for result in results), [text(r) for r in results]
             for result in results:
                 if result.returncode != 0:
