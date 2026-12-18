@@ -15,7 +15,7 @@ cd "$target_dir"
 # Read the first 3 bytes of the JSONL as a hex pair so we can
 # compare against the BOM signature without locale issues.
 first3_hex() {
-  head -c 3 .beads/issues.jsonl | xxd -p
+  od -An -tx1 -N3 .beads/issues.jsonl | tr -d '[:space:]'
 }
 
 case "$stage" in

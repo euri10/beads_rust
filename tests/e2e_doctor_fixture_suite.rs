@@ -44,6 +44,12 @@ fn doctor_fixture_suite_passes() {
     );
 
     let bin = env!("CARGO_BIN_EXE_br");
+    // Model a developer shell whose first python3 is an unusable shim and
+    // whose cache overrides would divert the startup-cache fixture.
+    let shell = tempfile::tempdir().expect("fixture shell");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("/bin/false", shell.path().join("python3")).expect("broken shim");
+    let path = common::cli::deduplicated_br_path();
 
     let output = Command::new("bash")
         .arg(&script)
@@ -51,6 +57,11 @@ fn doctor_fixture_suite_passes() {
         // run all fixtures even if one fails so the diagnostic shows the
         // full failure inventory.
         .env("FAIL_FAST", "0")
+        .env_remove("ONLY")
+        .env_remove("SKIP")
+        .env_remove("FIXTURES_ROOT")
+        .env("XDG_CACHE_HOME", shell.path().join("xdg"))
+        .env("BR_STARTUP_CACHE_DIR", shell.path().join("startup"))
         // A host with `br` installed in more than one $PATH directory (the
         // documented `~/.local/bin` vs `~/.cargo/bin` split) makes every
         // fixture's `br doctor` emit a `br_path_dupes` WARN, which fails
@@ -59,15 +70,13 @@ fn doctor_fixture_suite_passes() {
         // so `sqlite3`, `jq`, and `bash` stay reachable — several fixtures
         // shell out to them. The `multiple_br_in_path` fixture builds its own
         // $PATH, so duplicate detection is still exercised deliberately.
-        .env("PATH", common::cli::deduplicated_br_path())
-        // Strip developer env that might confuse `br doctor` discovery.
-        .env_remove("BD_DB")
-        .env_remove("BD_DATABASE")
-        .env_remove("BEADS_DB")
-        .env_remove("BEADS_CACHE_DIR")
-        .env_remove("BEADS_DIR")
-        .env_remove("BEADS_JSONL")
-        .env_remove("BR_STARTUP_CACHE")
+        .env(
+            "PATH",
+            std::env::join_paths(
+                std::iter::once(shell.path().to_owned()).chain(std::env::split_paths(&path)),
+            )
+            .expect("fixture PATH"),
+        )
         .output()
         .expect("spawn run_all.sh");
 
@@ -85,6 +94,12 @@ fn doctor_fixture_suite_passes() {
             output.status.code()
         );
     }
+
+    assert!(!shell.path().join("xdg").exists(), "used caller XDG cache");
+    assert!(
+        !shell.path().join("startup").exists(),
+        "used caller startup cache"
+    );
 
     // Print summary line so `cargo test --nocapture` is informative.
     let stdout = String::from_utf8_lossy(&output.stdout);

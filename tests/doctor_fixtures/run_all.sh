@@ -27,6 +27,11 @@
 
 set -uo pipefail
 
+# Neither the tool probes nor a fixture should use the caller's tracker
+# or divert the startup cache away from the fixture's private HOME.
+unset BD_DB BD_DATABASE BEADS_DB BEADS_DIR BEADS_JSONL BEADS_CACHE_DIR
+unset BR_STARTUP_CACHE BR_STARTUP_CACHE_DIR XDG_CACHE_HOME
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 FIXTURES_ROOT="${FIXTURES_ROOT:-$SCRIPT_DIR}"
 # Many fixtures drive the sqlite3 CLI. Hosts without one (RCH workers, slim
@@ -79,6 +84,23 @@ pass=0
 fail=0
 skipped=0
 
+# A version-manager shim can work in the checkout but fail in an empty
+# HOME. Probe there once and expose just the working interpreter to both
+# fixture scripts and the sqlite3 stand-in, without reordering other tools.
+fixture_python=""
+find_fixture_python() {
+    local candidate interpreter
+    while IFS= read -r candidate; do
+        if interpreter=$("$candidate" -c 'import sqlite3, sys; print(sys.executable)' 2>/dev/null) &&
+                [[ "$interpreter" = /* && -x "$interpreter" ]]; then
+            printf '%s\n' "$interpreter"
+            return 0
+        fi
+    done < <(type -aP python3)
+    echo "run_all.sh: need python3 with sqlite3 on PATH that works in an empty HOME" >&2
+    return 1
+}
+
 contains() {
     local needle="$1"; shift
     for item in "$@"; do [ "$item" = "$needle" ] && return 0; done
@@ -121,29 +143,30 @@ run_fixture() {
         return 1
     fi
 
-    local tmp; tmp="$(mktemp -d -t br-doctor-fixture-XXXXXX)"
+    local tmp; tmp="$(mktemp -d -t br-doctor-fixture-XXXXXX)" || return 1
     local diag="$tmp/_diag"
-    mkdir -p "$diag"
+    mkdir -p "$diag/bin" || return 1
+    if [ -z "$fixture_python" ]; then
+        fixture_python="$(cd "$tmp" && HOME="$tmp" find_fixture_python)" || exit 2
+    fi
+    ln -s "$fixture_python" "$diag/bin/python3" || return 1
+    local fixture_path="$diag/bin:$PATH"
 
     # `br doctor` walks parent directories to discover `.beads/`. We pin it
     # to the fixture tempdir by:
     #   1. cd-ing into $tmp before invoking br/scripts
     #   2. exporting BEADS_DIR=$tmp/.beads so even nested invocations honor it
-    #   3. clearing BD_*, BEADS_*, RUST_LOG-noisy env that the developer's
-    #      shell may have set
     # We do NOT use `env -i` because it strips PATH and PWD, and br needs PATH
     # to discover `git` for fixture-side `git init`.
     local doctor_env=(
         env
+        PATH="$fixture_path"
         HOME="$tmp"
         NO_COLOR=1
         RUST_LOG=error
         TOOL_BIN="$TOOL_BIN"
         BR_NO_AUTOFLUSH=1
         BEADS_DIR="$tmp/.beads"
-        # Strip developer-shell beads overrides.
-        --unset=BD_DB --unset=BD_DATABASE --unset=BEADS_DB
-        --unset=BR_STARTUP_CACHE
     )
 
     # Stage 1: plant the failure.
@@ -176,7 +199,7 @@ run_fixture() {
             esac
         done < "$tmp/.fixture_env"
         if [ -n "$fixture_path_prepend" ]; then
-            doctor_env+=(PATH="$fixture_path_prepend:${PATH:-}")
+            doctor_env+=(PATH="$fixture_path_prepend:$fixture_path")
         fi
     fi
 

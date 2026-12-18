@@ -16,12 +16,14 @@ Each fixture directory contains:
   leave the target in the planted-failure state. Captures a baseline snapshot
   under `<target_dir>/.fixture_baseline/` so the harness can verify what was
   planted survived doctor's read-only stages.
-- `assert.sh <target_dir> <stage>` — invoked in two stages:
+- `assert.sh <target_dir> <stage>` — invoked in three stages:
     - `assert.sh DIR detect` — runs `br doctor --json` and asserts the
       planted failure surfaces in the expected check name + status.
     - `assert.sh DIR post_repair` — invoked after `br doctor --repair`; asserts
       the failure is gone, quarantined, repaired, or truthfully still present
       for detect-only findings whose contract forbids an automatic fixer.
+    - `assert.sh DIR post_undo` — checks the fixture's restoration or
+      preservation guarantees after the undo attempt.
 - `README.md` — one-paragraph description: what FM, what severity, expected
   detect status, expected exit codes.
 
@@ -39,8 +41,22 @@ serves as the chokepoint regression test.
 
 `run_all.sh` is the bash driver. It iterates each fixture directory, sets up a
 tempdir, runs the recipe, runs the assertions, runs `--repair` + assertions,
-then undoes the first repair run and verifies it exits cleanly. Exits 0 if
-every fixture passes; non-zero on first failure with a clear diagnostic.
+then attempts to undo the first repair run and checks the resulting state.
+Use `FAIL_FAST=0` for the full failure inventory.
+
+For all 68 fixtures, run as an unprivileged user on Linux with a writable
+`TMPDIR` that supports symlinks, SQLite locking and Unix permissions.
+Use Bash 4+, GNU coreutils (including `od`), findutils, tar, awk, grep,
+sed, Git, jq and Python 3 with the standard `sqlite3` module. The driver
+probes Python candidates on PATH from a fresh fixture home so a broken
+version-manager shim can fall back to a working interpreter. It clears
+startup cache overrides so cache reads and writes stay in that home.
+
+Set `TOOL_BIN` to an absolute executable path. A complete run reports
+`Summary: pass=68 fail=0 skipped=0 of 68`. Use `ONLY` or `SKIP` for local
+diagnosis with the shell driver. Cargo clears those filters. A host that
+cannot keep the database missing or enforce a read-only lock can report
+an explicit precondition skip, which leaves that case unverified.
 
 Fixtures that need to exercise a public repair opt-in can write
 `BR_DOCTOR_FIXTURE_REPAIR_ARGS=...` to `<target_dir>/.fixture_env` during
