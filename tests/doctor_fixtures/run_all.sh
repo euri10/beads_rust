@@ -16,7 +16,7 @@
 #   SKIP — space-separated fixture names to skip
 #   ONLY — space-separated allowlist of fixture names; everything else skipped
 #   FAIL_FAST — if "1" (default), exit on first failure; if "0", run all
-#   REPLAY_IDEMPOTENCE — if "1", run --repair a second time and require
+#   REPLAY_IDEMPOTENCE — if "1", replay --repair after all authorized fixes and require
 #                        newly-created replay run actions to be empty
 #   REPLAY_IDEMPOTENCE_SKIP — space-separated fixture names to skip for replay
 #
@@ -24,6 +24,7 @@
 #   BR_DOCTOR_FIXTURE_PATH_PREPEND — prepend dirs to PATH for env-sensitive checks
 #   BR_DOCTOR_FIXTURE_REPAIR_ARGS — extra whitespace-separated args for the
 #                                   harness's `br doctor --repair` invocations
+#   BR_DOCTOR_FIXTURE_PREPARE_REPLAY — run assert.sh prepare_replay before replay
 
 set -uo pipefail
 
@@ -185,6 +186,7 @@ run_fixture() {
     # for fixers whose public contract requires an explicit flag, such as
     # `--unsafe-auto-fix`.
     local fixture_repair_args=()
+    local prepare_replay=0
     if [ -f "$tmp/.fixture_env" ]; then
         local fixture_path_prepend=""
         local fixture_env_line=""
@@ -195,6 +197,9 @@ run_fixture() {
                     ;;
                 BR_DOCTOR_FIXTURE_REPAIR_ARGS=*)
                     read -ra fixture_repair_args <<<"${fixture_env_line#BR_DOCTOR_FIXTURE_REPAIR_ARGS=}"
+                    ;;
+                BR_DOCTOR_FIXTURE_PREPARE_REPLAY=1)
+                    prepare_replay=1
                     ;;
             esac
         done < "$tmp/.fixture_env"
@@ -233,7 +238,7 @@ run_fixture() {
     ( cd "$tmp" && "${doctor_env[@]}" "$TOOL_BIN" "${repair_cmd[@]}" ) \
         > "$diag/repair.json" 2> "$diag/repair.stderr" || true
     # Snapshot the run-ids created by the FIRST --repair. Under
-    # REPLAY_IDEMPOTENCE=1 a second --repair below may add a
+    # REPLAY_IDEMPOTENCE=1 a later --repair below may add a
     # no-op run-dir that becomes the new "latest", so we resolve
     # the undo target explicitly against this pre-replay snapshot.
     local after_first_repair="$diag/runs_after_first_repair"
@@ -242,8 +247,8 @@ run_fixture() {
     first_repair_run_id="$(comm -13 "$before_first_repair" "$after_first_repair" | tail -n1)"
 
     # Stage 3.5 (pass-3, opt-in): idempotence replay gate. The
-    # chokepoint contract requires that running `--repair` twice
-    # in a row is a no-op on the second invocation. A second run
+    # chokepoint contract requires a no-op after completing the
+    # fixture's authorized repairs. A replay run
     # that produces any non-empty actions.jsonl line means either
     # the detector is impure (mutates a side-channel) or the fixer
     # isn't idempotent.
@@ -281,6 +286,11 @@ run_fixture() {
             skip_replay=1
         fi
         if [ "$skip_replay" -eq 0 ]; then
+            if [ "$prepare_replay" = 1 ] &&
+                ! ( cd "$tmp" && "${doctor_env[@]}" bash "$assert_sh" "$tmp" prepare_replay ); then
+                echo "[FAIL] $name: prepare_replay failed (workspace at $tmp)" >&2
+                return 1
+            fi
             local before_runs="$diag/replay_runs.before"
             local after_runs="$diag/replay_runs.after"
             list_run_ids "$runs_dir" > "$before_runs"
@@ -297,7 +307,7 @@ run_fixture() {
                     replay_action_count="$(grep -c -v '^[[:space:]]*$' "$newest_run/actions.jsonl" 2>/dev/null || echo 0)"
                     replay_action_count="${replay_action_count//[[:space:]]/}"
                     if [ "${replay_action_count:-0}" -gt 0 ]; then
-                        echo "[FAIL] $name: idempotence replay failed — second --repair produced $replay_action_count action(s)" >&2
+                        echo "[FAIL] $name: idempotence replay failed — replay produced $replay_action_count action(s)" >&2
                         echo "  --- replay actions.jsonl ---" >&2
                         sed 's/^/  /' "$newest_run/actions.jsonl" >&2
                         echo "  (workspace at $tmp)" >&2
@@ -322,7 +332,7 @@ run_fixture() {
 
     # Stage 5: undo the FIRST repair (best-effort). We pin to the
     # specific run-id captured before any replay so that a no-op
-    # second --repair under REPLAY_IDEMPOTENCE=1 doesn't shadow
+    # replay under REPLAY_IDEMPOTENCE=1 doesn't shadow
     # the meaningful run via the `latest` alias. If for any
     # reason we failed to capture a first-repair run-id (e.g., a
     # detector that emits zero findings), fall back to `latest`.

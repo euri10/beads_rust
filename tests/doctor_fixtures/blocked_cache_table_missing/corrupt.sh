@@ -27,8 +27,9 @@ b_id=$(echo "$ids" | sed -n 2p)
   echo "corrupt: failed to enumerate issue IDs" >&2
   exit 1
 }
-"$tool_bin" dep add "$a_id" "$b_id" --type blocks >/dev/null 2>&1 || true
-"$tool_bin" sync --flush-only >/dev/null 2>&1 || true
+"$tool_bin" dep add "$a_id" "$b_id" --type blocks >/dev/null
+"$tool_bin" sync --flush-only >/dev/null
+echo BR_DOCTOR_FIXTURE_PREPARE_REPLAY=1 > .fixture_env
 
 # The test harness removes the derived cache and its index. The narrow
 # maintenance fixer recreates both in place.

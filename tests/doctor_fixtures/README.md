@@ -79,9 +79,11 @@ never fixtures.
 
 `run_all.sh` supports an OPT-IN idempotence-replay gate between Stage 3
 (`--repair`) and Stage 4 (`post_repair` assertions). When enabled, the harness
-runs `--repair` a SECOND time on the already-repaired workspace and asserts
-the new run-dir's `actions.jsonl` is empty — proving the fixer is idempotent
-per the chokepoint contract:
+repeats `--repair` on the repaired workspace and checks that every new
+run's `actions.jsonl` is empty. A fixture with distinct repair authorizations
+can set `BR_DOCTOR_FIXTURE_PREPARE_REPLAY=1` in `.fixture_env`. Its
+`assert.sh DIR prepare_replay` must verify the first repair and complete
+the separately authorized work before the harness takes the replay snapshot.
 
 ```bash
 REPLAY_IDEMPOTENCE=1 bash tests/doctor_fixtures/run_all.sh

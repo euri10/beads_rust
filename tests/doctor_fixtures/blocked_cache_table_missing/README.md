@@ -11,10 +11,13 @@
   derived cache and its index in place, inside the dedicated maintenance
   transaction, and mark the cache stale. The invocation reports remaining
   findings and ends without JSONL reconstruction or additional fixers.
-- **Round-trip scope**: The repair is recorded in the doctor's reversible
-  session. This fixture checks only that the main database still exists
-  after best-effort undo; it does not assert byte-for-byte family restoration
-  or cache repopulation.
+- **Replay**: With `REPLAY_IDEMPOTENCE=1`, verify the maintenance audit and
+  stale warning before authorizing a second repair. Only a blocked cache
+  rebuild is expected. The third invocation must report a verified no-op
+  and record no actions.
+- **Round-trip scope**: In both modes undo targets the first maintenance
+  run. The main database must survive best-effort undo. The fixture makes
+  no claim of byte-for-byte family restoration.
 - **Expected exit codes**:
     - detect: 1 (error present)
     - repair: 0 or 2 (maintenance complete; other findings may remain)
