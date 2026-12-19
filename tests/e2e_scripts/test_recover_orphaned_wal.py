@@ -223,11 +223,13 @@ class RecoveryTests(unittest.TestCase):
         self.assert_refused('unknown database sidecars')
 
     def test_certificates_and_namespace_bytes_retained_not_reused(self):
-        for suffix in ('-wal-cert', '-wal-cert-head', '-fsqlite-ns-gate', '-fsqlite-ns-use'):
+        evidence = ('-wal-cert', '-wal-cert-head', '-fsqlite-ns-gate', '-fsqlite-ns-use',
+                    '-wal-fec', '-wal-fec.lock')
+        for suffix in evidence:
             recovery.component(self.db, suffix).write_bytes(b'engine evidence' + suffix.encode())
         before = family(self.db)
         recovery.recover_copy(self.db, self.output)
-        for suffix in ('-wal-cert', '-wal-cert-head', '-fsqlite-ns-gate', '-fsqlite-ns-use'):
+        for suffix in evidence:
             self.assertEqual(recovery.component(self.output / 'before' / 'beads.db', suffix).read_bytes(), before[suffix])
             self.assertFalse(recovery.component(self.output / 'beads.db', suffix).exists())
         self.assertEqual(before, family(self.db))

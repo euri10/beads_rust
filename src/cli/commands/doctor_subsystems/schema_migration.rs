@@ -67,6 +67,7 @@ const FAILED_SCHEMA: &str = "br.doctor.schema_migration.failed.v1";
 const PREINSTALL_RESTORED_SCHEMA: &str = "br.doctor.schema_migration.preinstall_restored.v1";
 const UNDO_SCHEMA: &str = "br.doctor.schema_migration.undo.v1";
 const FAMILY_SUFFIXES: &[&str] = &["", "-wal", "-shm", "-journal"];
+const FEC_SUFFIXES: &[&str] = &config::WAL_FEC_SUFFIXES;
 const MIGRATION_RECEIPT_NAMES: &[&str] = &[
     "prepared.json",
     "commit-ready.json",
@@ -5059,7 +5060,7 @@ fn maintenance_candidate_path(db_path: &Path, run_dir: &Path) -> Result<PathBuf>
 }
 
 fn require_absent_family(base_path: &Path) -> Result<()> {
-    for suffix in FAMILY_SUFFIXES {
+    for suffix in FAMILY_SUFFIXES.iter().chain(FEC_SUFFIXES) {
         let path = family_component_path(base_path, suffix);
         if secure_file_metadata(&path)?.is_some() {
             return Err(BeadsError::internal(format!(
@@ -6139,12 +6140,9 @@ fn install_undo_restored_main_resuming(
     // discovering that drift afterward would leave the restored schema paired
     // with a newer applied-generation WAL. The same classification below also
     // admits sidecars already quarantined or restored by a partial undo.
-    for component in applied
-        .components
-        .iter()
-        .filter(|component| !component.suffix.is_empty())
+    for component in migration_components(applied).filter(|component| !component.suffix.is_empty())
     {
-        undo_component_requires_quarantine(db_path, quarantine_dir, component, restored)?;
+        undo_component_requires_quarantine(db_path, quarantine_dir, &component, restored)?;
     }
     let quarantined_main = backup_component_path(quarantine_dir, db_path, "")?;
     let live_metadata = secure_file_metadata(db_path)?
@@ -8294,7 +8292,35 @@ fn hash_len_prefixed(hasher: &mut Sha256, bytes: &[u8]) {
 }
 
 fn raw_family_witness(db_path: &Path) -> Result<RawFamilyWitness> {
-    raw_family_witness_for_suffixes(db_path, FAMILY_SUFFIXES.iter().copied())
+    let mut family = raw_family_witness_for_suffixes(
+        db_path,
+        FAMILY_SUFFIXES.iter().chain(FEC_SUFFIXES).copied(),
+    )?;
+    // Keep existing receipt hashes and plan tokens when neither FEC path
+    // exists. Whenever either exists the receipt binds both paths.
+    if family.components[FAMILY_SUFFIXES.len()..]
+        .iter()
+        .all(|c| !c.present)
+    {
+        family.components.truncate(FAMILY_SUFFIXES.len());
+    }
+    Ok(family)
+}
+
+// An omitted FEC pair means both names must be absent. Check that even
+// when resuming an old undo, before exchanging the main database.
+fn migration_components(family: &RawFamilyWitness) -> impl Iterator<Item = RawComponentWitness> {
+    let missing = FEC_SUFFIXES
+        .iter()
+        .filter(|_| family.components.len() == FAMILY_SUFFIXES.len())
+        .map(|suffix| RawComponentWitness {
+            suffix: (*suffix).to_owned(),
+            present: false,
+            length: None,
+            sha256: None,
+            unix_mode: None,
+        });
+    family.components.iter().cloned().chain(missing)
 }
 
 fn raw_family_witness_for_suffixes<'a>(
@@ -8373,7 +8399,7 @@ fn refuse_non_regular_component(db_path: &Path) -> Result<()> {
             path: db_path.to_path_buf(),
         });
     }
-    for suffix in &FAMILY_SUFFIXES[1..] {
+    for suffix in FAMILY_SUFFIXES[1..].iter().chain(FEC_SUFFIXES) {
         let _ = secure_file_metadata(&family_component_path(db_path, suffix))?;
     }
     Ok(())
@@ -8651,7 +8677,7 @@ fn verify_backup_family(
     before_dir: &Path,
     expected: &RawFamilyWitness,
 ) -> Result<()> {
-    for component in &expected.components {
+    for component in migration_components(expected) {
         let backup = backup_component_path(before_dir, db_path, &component.suffix)?;
         let metadata = secure_file_metadata(&backup)?;
         if !component.present {
@@ -8871,8 +8897,8 @@ fn quarantine_live_family_resuming(
     applied: &RawFamilyWitness,
     restored: &RawFamilyWitness,
 ) -> Result<()> {
-    for component in &applied.components {
-        if !undo_component_requires_quarantine(db_path, quarantine_dir, component, restored)? {
+    for component in migration_components(applied) {
+        if !undo_component_requires_quarantine(db_path, quarantine_dir, &component, restored)? {
             continue;
         }
         let source = family_component_path(db_path, &component.suffix);
@@ -8884,7 +8910,7 @@ fn quarantine_live_family_resuming(
                 destination.display()
             ))
         })?;
-        verify_component_bytes(&destination, &quarantined_metadata, component)?;
+        verify_component_bytes(&destination, &quarantined_metadata, &component)?;
         set_file_permissions(&destination, None)?;
     }
     if let Some(parent) = db_path.parent() {
@@ -8940,14 +8966,20 @@ fn component_for_suffix<'a>(
 }
 
 fn validate_raw_family_witness(family: &RawFamilyWitness) -> Result<()> {
-    if family.components.len() != FAMILY_SUFFIXES.len() {
+    if family.components.len() != FAMILY_SUFFIXES.len()
+        && family.components.len() != FAMILY_SUFFIXES.len() + FEC_SUFFIXES.len()
+    {
         return Err(BeadsError::internal(format!(
-            "schema migration raw witness has {} components, expected {}",
+            "schema migration raw witness has {} components, expected {} with an optional FEC pair",
             family.components.len(),
             FAMILY_SUFFIXES.len()
         )));
     }
-    for (component, expected_suffix) in family.components.iter().zip(FAMILY_SUFFIXES) {
+    for (component, expected_suffix) in family
+        .components
+        .iter()
+        .zip(FAMILY_SUFFIXES.iter().chain(FEC_SUFFIXES))
+    {
         let has_valid_hash = component.sha256.as_deref().is_some_and(|hash| {
             hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
         });
@@ -15365,6 +15397,10 @@ mod tests {
     ))]
     fn interrupted_preinstall_sidecar_move_restores_exact_receipt_family() {
         let (_temp, migration) = reviewed_v14_migration_context();
+        let fec = family_component_path(&migration.db_path, "-wal-fec");
+        let guard = family_component_path(&migration.db_path, "-wal-fec.lock");
+        fs::write(&fec, b"repair groups").unwrap();
+        fs::write(&guard, []).unwrap();
         let journal = family_component_path(&migration.db_path, "-journal");
         fs::write(&journal, b"receipt-bound journal bytes").expect("write journal fixture");
         let expected = raw_family_witness(&migration.db_path).expect("expected raw family");
@@ -15374,7 +15410,19 @@ mod tests {
         ensure_new_directory(&before_dir).expect("create before dir");
         copy_family_to_backup(&migration.db_path, &before_dir, &expected)
             .expect("copy exact family");
+        validate_raw_family_witness(&expected).unwrap();
+        assert_eq!(
+            fs::read(before_dir.join("beads.db-wal-fec")).unwrap(),
+            b"repair groups"
+        );
+        assert!(
+            fs::read(before_dir.join("beads.db-wal-fec.lock"))
+                .unwrap()
+                .is_empty()
+        );
         ensure_new_directory(&displaced_dir).expect("create displaced dir");
+        rename_path_no_replace(&fec, &displaced_dir.join("beads.db-wal-fec")).unwrap();
+        rename_path_no_replace(&guard, &displaced_dir.join("beads.db-wal-fec.lock")).unwrap();
         let displaced_journal =
             backup_component_path(&displaced_dir, &migration.db_path, "-journal")
                 .expect("displaced journal path");
@@ -15390,6 +15438,8 @@ mod tests {
             &migration.write_authority,
         )
         .expect("reconcile interrupted sidecar move");
+        assert_eq!(fs::read(fec).unwrap(), b"repair groups");
+        assert!(fs::read(guard).unwrap().is_empty());
         assert_eq!(restored, expected);
         assert_eq!(
             raw_family_witness(&migration.db_path).expect("live exact family"),
@@ -15399,6 +15449,33 @@ mod tests {
             .write_authority
             .verify_database_authority()
             .expect("original main remains authoritative");
+    }
+
+    #[test]
+    fn migration_binds_both_fec_paths_only_when_needed() {
+        let temp = TempDir::new().unwrap();
+        let db = temp.path().join("beads.db");
+        fs::write(&db, b"db").unwrap();
+        let original = raw_family_witness(&db).unwrap();
+        assert_eq!(original.components.len(), 4);
+        validate_raw_family_witness(&original).unwrap();
+        fs::write(family_component_path(&db, "-wal-fec.lock"), []).unwrap();
+        let error = verify_backup_family(&db, temp.path(), &original).unwrap_err();
+        assert!(
+            error.to_string().contains("unexpected backup exists"),
+            "{error}"
+        );
+        let mut current = raw_family_witness(&db).unwrap();
+        validate_raw_family_witness(&current).unwrap();
+        assert!(!component_for_suffix(&current, "-wal-fec").unwrap().present);
+        assert!(
+            component_for_suffix(&current, "-wal-fec.lock")
+                .unwrap()
+                .present
+        );
+        current.components.pop();
+        let error = validate_raw_family_witness(&current).unwrap_err();
+        assert!(error.to_string().contains("5 components"), "{error}");
     }
 
     #[test]
@@ -15690,7 +15767,7 @@ mod tests {
     #[test]
     #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
     fn resumed_undo_refuses_sidecar_drift_before_staging_or_exchanging_main() {
-        for suffix in ["-wal", "-shm", "-journal"] {
+        for suffix in ["-wal", "-shm", "-journal", "-wal-fec", "-wal-fec.lock"] {
             let (_temp, migration) = reviewed_v14_migration_context();
             let run_dir = migration.beads_dir.join("undo-sidecar-admission");
             let before_dir = run_dir.join("before");

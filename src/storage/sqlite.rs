@@ -19311,19 +19311,13 @@ fn finish_issue_mutation_write_probe(
 /// FrankenSQLite creates sidecars beside any database path it opens: the
 /// classic `-wal`/`-shm`/`-journal`, the multi-process namespace files
 /// (`-fsqlite-ns-gate`/`-fsqlite-ns-use`), the WAL-cert files
-/// (`-wal-cert`/`-wal-cert-head`), and a `.`-separated `.fsqlite-migration-state`
+/// (`-wal-cert`/`-wal-cert-head`), FEC groups and lock, and a `.fsqlite-migration-state`
 /// file. All of them must go so nothing is left in `TMPDIR` (#299) — reaping
 /// only the classic three silently leaked the fsqlite-specific sidecars.
 /// Missing files are ignored; this is invoked on teardown and on a failed
 /// open, so errors are intentionally swallowed (logged at debug level).
 fn remove_temp_db_files(path: &Path) {
-    let mut targets = vec![path.to_path_buf()];
-    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-        for &suffix in crate::config::db_sidecar_suffixes() {
-            targets.push(path.with_file_name(format!("{name}{suffix}")));
-        }
-    }
-    for target in targets {
+    for target in crate::config::database_family_paths(path) {
         match std::fs::remove_file(&target) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -19687,7 +19681,7 @@ fn namespace_sidecar_mode_repair_required(db_path: &Path) -> Result<bool> {
     }
 }
 
-fn database_sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
+pub(crate) fn database_sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
     let mut sidecar = db_path.as_os_str().to_os_string();
     sidecar.push(suffix);
     PathBuf::from(sidecar)
@@ -20873,10 +20867,6 @@ fn connection_user_version(conn: &Connection) -> Option<u32> {
 /// covered by the read-only contract (GitHub #476).
 pub(crate) const SHM_READ_MARK_RANGE: std::ops::Range<usize> = 100..120;
 
-/// Suffixes that make up a SQLite database family on disk; `""` is the main
-/// file.
-const DATABASE_FAMILY_SUFFIXES: [&str; 4] = ["", "-wal", "-shm", "-journal"];
-
 /// Largest main database file the read-only-open probe will copy. Larger
 /// databases skip the probe so `br doctor` stays cheap.
 const READ_ONLY_OPEN_PROBE_MAX_BYTES: u64 = 64 * 1024 * 1024;
@@ -20885,21 +20875,20 @@ const READ_ONLY_OPEN_PROBE_MAX_BYTES: u64 = 64 * 1024 * 1024;
 /// artifact is `None`.
 pub(crate) type DatabaseFamilySnapshot = BTreeMap<String, Option<Vec<u8>>>;
 
-fn database_family_member_path(db_path: &Path, suffix: &str) -> PathBuf {
-    if suffix.is_empty() {
-        db_path.to_path_buf()
-    } else {
-        PathBuf::from(format!("{}{suffix}", db_path.to_string_lossy()))
-    }
+/// Snapshot the classic SQLite payloads. An active writer's repair worker
+/// may append FEC groups independently of a concurrent reader.
+pub(crate) fn database_family_snapshot(db_path: &Path) -> std::io::Result<DatabaseFamilySnapshot> {
+    snapshot_components(db_path, ["", "-wal", "-shm", "-journal"])
 }
 
-/// Read the main database file and its `-wal`, `-shm`, and `-journal`
-/// sidecars. Only "not found" is tolerated; any other read error surfaces.
-pub(crate) fn database_family_snapshot(db_path: &Path) -> std::io::Result<DatabaseFamilySnapshot> {
-    DATABASE_FAMILY_SUFFIXES
+fn snapshot_components<'a>(
+    db_path: &Path,
+    suffixes: impl IntoIterator<Item = &'a str>,
+) -> std::io::Result<DatabaseFamilySnapshot> {
+    suffixes
         .into_iter()
         .map(|suffix| {
-            let path = database_family_member_path(db_path, suffix);
+            let path = database_sidecar_path(db_path, suffix);
             let bytes = match std::fs::read(&path) {
                 Ok(bytes) => Some(bytes),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -20914,7 +20903,7 @@ pub(crate) fn database_family_snapshot(db_path: &Path) -> std::io::Result<Databa
 /// promised to be read-only.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct FamilyByteDiff {
-    /// `"main database file"`, `"-wal"`, `"-shm"`, or `"-journal"`.
+    /// `"main database file"` or the sidecar suffix.
     pub artifact: String,
     /// `"presence"` (created or removed), `"length"`, or `"bytes"`.
     pub kind: &'static str,
@@ -21027,9 +21016,8 @@ pub(crate) struct ReadOnlyOpenProbe {
 /// Prove, on a private copy of the database family, that
 /// [`SqliteStorage::open_current_read_only`] is observational.
 ///
-/// Every file that shares the database's name prefix (the main file, the
-/// WAL/SHM/journal sidecars, and fsqlite's namespace and certificate
-/// sidecars) is copied into a temporary directory; the four family members
+/// Copy the database and its siblings except the inode-bound namespace
+/// files into a temporary directory. SQLite payloads and WAL repair files
 /// are snapshotted, a read-only handle is opened and dropped, and the family
 /// is snapshotted again. The caller's own database is never opened by this
 /// probe, so it is safe to run inside `br doctor` on a live workspace.
@@ -21091,7 +21079,17 @@ pub(crate) fn probe_read_only_open_is_observational(db_path: &Path) -> Result<Re
         copied_bytes += std::fs::copy(entry.path(), scratch.path().join(&name))?;
     }
 
-    let before = database_family_snapshot(&copy_path)?;
+    // The private copy has no concurrent writer, so repair metadata must
+    // also remain byte-identical across the read-only open.
+    let snapshot = || -> std::io::Result<_> {
+        let mut family = database_family_snapshot(&copy_path)?;
+        family.extend(snapshot_components(
+            &copy_path,
+            crate::config::WAL_FEC_SUFFIXES,
+        )?);
+        Ok(family)
+    };
+    let before = snapshot()?;
     let opened = match SqliteStorage::open_current_read_only(&copy_path)? {
         Some(storage) => {
             drop(storage);
@@ -21099,7 +21097,7 @@ pub(crate) fn probe_read_only_open_is_observational(db_path: &Path) -> Result<Re
         }
         None => false,
     };
-    let after = database_family_snapshot(&copy_path)?;
+    let after = snapshot()?;
     Ok(ReadOnlyOpenProbe {
         skipped: None,
         opened,
@@ -30709,6 +30707,8 @@ required_fields:
                     "-fsqlite-ns-use",
                     "-wal-cert",
                     "-wal-cert-head",
+                    "-wal-fec",
+                    "-wal-fec.lock",
                     ".fsqlite-migration-state",
                 ]
                 .iter()
@@ -30740,6 +30740,8 @@ required_fields:
             "-fsqlite-ns-use",
             "-wal-cert",
             "-wal-cert-head",
+            "-wal-fec",
+            "-wal-fec.lock",
             ".fsqlite-migration-state",
         ];
         for suffix in sidecars {

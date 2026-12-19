@@ -614,12 +614,21 @@ the suffix lists; `doctor`'s family walk reads the same constants):
 |---|---|---|---|
 | `beads.db` | br | main database | `db.exists`, `db.open`, `sqlite.integrity_check` |
 | `beads.db-wal`, `-shm`, `-journal` | engine | classic WAL / WAL-index / rollback journal | `db.sidecars`, `wal_size`; `-shm` reader marks (offsets 100..120) are the one thing a read-only open may write |
+| `beads.db-wal-fec`, `-wal-fec.lock` | engine (0.5.1) | optional WAL repair groups and their mutation lock | `db.sidecars`, engine inventory and bundle manifest. Preserve both across whole-family backup and rollback. |
 | `beads.db-wal-cert`, `-wal-cert-head` | engine (0.2+) | parallel-WAL durability certificates | derived state; a certificate written by a different engine generation makes every cert-regenerating write fail while reads stay healthy (GH #441); br quarantines it into `.br_recovery/` so the engine regenerates it |
 | `beads.db-fsqlite-ns-gate`, `-fsqlite-ns-use` | engine (0.1.18+) | multi-process namespace admission | `db.namespace_identity` compares the recorded generation with the main file before any live engine open; distinguishes a mismatch from unavailable evidence and absent sidecars. `permissions.db_sidecars` flags group/other exposure beyond what the linked engine admits; namespace identity diagnosis preserves the files and offers no namespace fixer |
 | `beads.db.fsqlite-migration-state` | engine | migration bookkeeping | carried with the family |
 | `.br-db-write-<hash>.lock`, `.br-db-openers-<hash>.lock`, `.br-db-openers-<hash>.transition.lock` | br | write authority, opener registration and serialized checkpoint admission | `write_lock`, engine block |
 | `.br_recovery/` | br | forensic backups taken before recovery rebuilds (whole family) | `db.recovery_artifacts` (info), `db.recovery_artifacts.aged` (warn past `RECOVERY_AGED_TTL_DAYS = 30`), `db.foreign_recovery_debris` |
 | `.br_history/` | br | bounded JSONL snapshots (`br history`) | `br_history.size` |
+
+The native WAL worker can append repair groups for committed frames that
+survive until the next writable open. A checkpoint reclaims groups from the
+retired generation and can leave an empty `-wal-fec`. Absence, zero bytes
+and populated files are all normal. The engine keeps the companion lock
+inode stable across resets. Only move it with an excluded database family
+or remove it after the private database closes. The bundle inventories both
+files but `--include-db` copies only the classic SQLite family.
 
 Recovery artifacts are never removed automatically; `br doctor --repair`
 offers to quarantine only the aged ones. Removal is an operator decision.

@@ -11,18 +11,6 @@ use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
-/// Sidecar suffixes FrankenSQLite may leave beside `beads.db`.
-const SIDECAR_SUFFIXES: [&str; 8] = [
-    "-wal",
-    "-shm",
-    "-wal-cert",
-    "-wal-cert-head",
-    "-ns",
-    "-journal",
-    "-fsqlite-ns-gate",
-    "-fsqlite-ns-use",
-];
-
 /// Recovery artifacts listed at most this many entries deep.
 const RECOVERY_ARTIFACT_LIMIT: usize = 50;
 
@@ -352,8 +340,9 @@ fn recovery_artifacts(beads_dir: &Path) -> (Vec<EngineFile>, bool) {
 /// Build the engine block for a workspace.
 #[must_use]
 pub fn engine_block(beads_dir: &Path, db_path: &Path) -> EngineBlock {
-    let sidecars = SIDECAR_SUFFIXES
-        .iter()
+    let sidecars = crate::config::db_sidecar_suffixes()
+        .copied()
+        .chain(["-ns"]) // Also report legacy namespace files without moving them.
         .filter_map(|suffix| engine_file(&sidecar_path(db_path, suffix)))
         .collect();
     let (recovery_artifacts, recovery_artifacts_truncated) = recovery_artifacts(beads_dir);
@@ -441,6 +430,8 @@ mod tests {
         std::fs::write(beads_dir.join("beads.db-wal"), b"wal").unwrap();
         std::fs::write(beads_dir.join("beads.db-fsqlite-ns-gate"), b"").unwrap();
         std::fs::write(beads_dir.join("beads.db-fsqlite-ns-use"), b"namespace").unwrap();
+        std::fs::write(beads_dir.join("beads.db-wal-fec"), b"groups").unwrap();
+        std::fs::write(beads_dir.join("beads.db-wal-fec.lock"), []).unwrap();
         std::fs::create_dir_all(beads_dir.join(".br_recovery").join("run-1")).unwrap();
         std::fs::write(
             beads_dir
@@ -455,7 +446,19 @@ mod tests {
         assert_eq!(block.name, "frankensqlite");
         assert_eq!(block.crate_name, "fsqlite");
         assert!(!block.version.is_empty());
-        assert_eq!(block.sidecars.len(), 3);
+        assert_eq!(block.sidecars.len(), 5);
+        assert!(
+            block
+                .sidecars
+                .iter()
+                .any(|s| s.file.ends_with("-wal-fec") && s.bytes == 6)
+        );
+        assert!(
+            block
+                .sidecars
+                .iter()
+                .any(|s| s.file.ends_with("-wal-fec.lock") && s.bytes == 0)
+        );
         assert!(block.sidecars[0].file.ends_with("beads.db-wal"));
         assert_eq!(block.sidecars[0].bytes, 3);
         assert_eq!(block.sidecars[1].bytes, 0);

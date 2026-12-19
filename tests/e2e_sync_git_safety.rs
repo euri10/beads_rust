@@ -1524,6 +1524,8 @@ fn is_allowed_sync_file(rel_path: &str) -> bool {
         "db-wal",                     // SQLite WAL
         "db-wal-cert",                // fsqlite parallel-WAL durability certificate
         "db-wal-cert-head",           // fsqlite checkpoint hand-off head
+        "db-wal-fec",                 // native WAL repair groups
+        "db-wal-fec.lock",            // engine serialization of repair group mutations
         "db-shm",                     // SQLite shared memory
         "db-fsqlite-ns-gate",         // fsqlite multi-process namespace gate
         "db-fsqlite-ns-use",          // fsqlite multi-process namespace use-count

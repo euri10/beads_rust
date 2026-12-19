@@ -85,6 +85,7 @@ class AuditTests(unittest.TestCase):
     def test_all_major_runtime_families_are_detected_even_when_ignored(self):
         paths = {"beads.db": "database", "beads.db-wal": "wal", "beads.db-shm": "shared_index",
                  "beads.db-journal": "journal", "beads.db-wal-cert": "certificate",
+                 "beads.db-wal-fec": "wal_fec", "beads.db-wal-fec.lock": "coordination_lock",
                  "beads.db-wal-cert-head": "certificate_head", "beads.db-fsqlite-ns-gate": "namespace",
                  "beads.db-fsqlite-ns-use": "namespace", "beads.db.fsqlite-migration-state": "migration_state",
                  ".br-db-openers-abc.lock": "coordination_lock", ".br-wal-index-original": "shared_index_recovery",

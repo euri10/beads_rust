@@ -29,6 +29,7 @@ SCHEMA = "br.git-runtime-audit.v1"
 OID = re.compile(rb"(?:[0-9a-f]{40}|[0-9a-f]{64})\Z")
 MODES = {b"100644", b"100755", b"120000", b"160000"}
 SIDECAR_SUFFIXES = (
+    (b"-wal-fec", "wal_fec"), (b"-wal-fec.lock", "coordination_lock"),
     (b"-wal-cert-head", "certificate_head"), (b"-wal-cert", "certificate"),
     (b"-fsqlite-ns-gate", "namespace"), (b"-fsqlite-ns-use", "namespace"),
     (b".fsqlite-migration-state", "migration_state"),
@@ -111,6 +112,7 @@ def runtime_kind(path: bytes, beads_dirs: tuple[bytes, ...], databases: tuple[by
                 stem = name[:-len(suffix)]
                 if (stem.endswith((b".db", b".sqlite", b".sqlite3"))
                         or kind in {"namespace", "migration_state"}
+                        or (stem.endswith(b".vacuum") and kind in {"wal_fec", "coordination_lock"})
                         or (b".vacuum" in stem and kind.startswith("certificate"))):
                     return kind
         if name.endswith((b".sqlite", b".sqlite3")):

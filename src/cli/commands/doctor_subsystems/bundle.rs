@@ -14,7 +14,7 @@
 //!   `.beads/.br_recovery/`, and `.beads/.br_history/`;
 //! - `db-family.json` — presence, size, mtime, and SHA-256 of every engine
 //!   family member (`beads.db`, `-wal`, `-shm`, `-journal`, certificates,
-//!   namespace files);
+//!   WAL repair files, namespace files and migration state);
 //! - `db-dump.json` — the `metadata` table, `sqlite_master`, and the most
 //!   recent events, read through a read-only engine connection (an open or
 //!   query failure is recorded in the member, never fatal);
@@ -52,20 +52,8 @@ use crate::output::OutputContext;
 /// `manifest.json` inside it.
 pub const BUNDLE_SCHEMA: &str = "br.doctor.bundle.v1";
 
-/// Engine family members inventoried (and, with `--include-db`, copied).
-const DB_FAMILY_SUFFIXES: [&str; 8] = [
-    "",
-    "-wal",
-    "-shm",
-    "-journal",
-    "-wal-cert",
-    "-wal-cert-head",
-    "-fsqlite-ns-gate",
-    "-fsqlite-ns-use",
-];
-
-/// Family members whose bytes `--include-db` copies (the certificate and
-/// namespace files are derived state and stay inventory-only).
+/// Only classic SQLite files are included as raw bytes. Engine metadata,
+/// including WAL repair groups, stays inventory-only.
 const DB_FAMILY_COPIED: [&str; 4] = ["", "-wal", "-shm", "-journal"];
 
 static EMAIL: LazyLock<Regex> = LazyLock::new(|| {
@@ -386,11 +374,9 @@ fn sha256_of_file(path: &Path) -> Option<(u64, String)> {
 }
 
 fn db_family(db_path: &Path) -> Value {
-    let base = db_path.to_string_lossy();
-    let members: Vec<Value> = DB_FAMILY_SUFFIXES
-        .iter()
-        .map(|suffix| {
-            let path = PathBuf::from(format!("{base}{suffix}"));
+    let members: Vec<Value> = config::database_family_paths(db_path)
+        .into_iter()
+        .map(|path| {
             let name = path
                 .file_name()
                 .map(|name| name.to_string_lossy().into_owned())
@@ -592,7 +578,14 @@ mod tests {
         fs::write(&db_path, b"not really a database").expect("write db");
         let family = db_family(&db_path);
         let members = family["members"].as_array().expect("members");
-        assert_eq!(members.len(), DB_FAMILY_SUFFIXES.len());
+        assert_eq!(members.len(), 1 + config::db_sidecar_suffixes().count());
+        for name in ["beads.db-wal-fec", "beads.db-wal-fec.lock"] {
+            assert!(
+                members
+                    .iter()
+                    .any(|m| m["name"] == name && m["present"] == false)
+            );
+        }
         assert_eq!(members[0]["name"], "beads.db");
         assert_eq!(members[0]["present"], true);
         assert_eq!(members[0]["bytes"], 21);

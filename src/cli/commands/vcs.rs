@@ -641,7 +641,8 @@ fn classify_runtime_file(path: &str, database: Option<&str>) -> Option<RuntimeFi
 fn runtime_database_suffix_kind(suffix: &str) -> Option<RuntimeFileKind> {
     match suffix {
         "" => Some(RuntimeFileKind::Database),
-        "-wal" => Some(RuntimeFileKind::Wal),
+        "-wal" | "-wal-fec" => Some(RuntimeFileKind::Wal),
+        "-wal-fec.lock" => Some(RuntimeFileKind::WriterCoordination),
         "-shm" => Some(RuntimeFileKind::SharedMemory),
         "-journal" => Some(RuntimeFileKind::Journal),
         "-wal-cert" | "-wal-cert-head" => Some(RuntimeFileKind::WalCertificate),
@@ -2195,6 +2196,8 @@ mod tests {
             ("beads.db-journal", RuntimeFileKind::Journal),
             ("beads.db-wal-cert", RuntimeFileKind::WalCertificate),
             ("beads.db-wal-cert-head", RuntimeFileKind::WalCertificate),
+            ("beads.db-wal-fec", RuntimeFileKind::Wal),
+            ("beads.db-wal-fec.lock", RuntimeFileKind::WriterCoordination),
             ("beads.db-fsqlite-ns-gate", RuntimeFileKind::NamespaceState),
             ("beads.db-fsqlite-ns-use", RuntimeFileKind::NamespaceState),
             (
@@ -2263,6 +2266,7 @@ mod tests {
             "docs/beads.db-wal",
             "beads.db-walrus",
             "beads.db-wal-cert-head.md",
+            "beads.db-wal-fec.notes",
             "beads.db.badger.md",
             "beads.db.corruption.md",
             "beads.db.stale.md",

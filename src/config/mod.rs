@@ -1263,19 +1263,6 @@ pub(crate) fn quarantine_truncated_wal_sidecar(db_path: &Path, beads_dir: &Path)
     }
 }
 
-/// Engine sidecar suffixes that only mean something next to a database file
-/// (`docs/reliability/ENGINE_OPERATING_MODEL.md` §4).
-const DATABASE_SIDECAR_SUFFIXES: [&str; 8] = [
-    "-wal",
-    "-shm",
-    "-journal",
-    "-wal-cert",
-    "-wal-cert-head",
-    "-fsqlite-ns-gate",
-    "-fsqlite-ns-use",
-    ".fsqlite-migration-state",
-];
-
 /// beads_rust-avhq: quarantine engine sidecars left behind when the database
 /// file itself is gone (a hand-deleted `beads.db`, a partial restore, a copied
 /// `.beads/` without the DB). FrankenSQLite 0.3 reads a `-wal-cert` or
@@ -1297,10 +1284,9 @@ pub(crate) fn quarantine_orphaned_sidecars(db_path: &Path, beads_dir: &Path) {
             return;
         }
     }
-    let base = db_path.to_string_lossy();
-    let orphans: Vec<PathBuf> = DATABASE_SIDECAR_SUFFIXES
-        .iter()
-        .map(|suffix| PathBuf::from(format!("{base}{suffix}")))
+    let orphans: Vec<PathBuf> = database_family_paths(db_path)
+        .into_iter()
+        .skip(1)
         .filter(|path| fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file()))
         .collect();
     if orphans.is_empty() {
@@ -2956,18 +2942,23 @@ pub(crate) const FSQLITE_NAMESPACE_SIDECAR_SUFFIXES: &[&str] =
 /// next to the classic `-wal` file.
 pub(crate) const FSQLITE_WAL_CERT_SIDECAR_SUFFIXES: &[&str] = &["-wal-cert", "-wal-cert-head"];
 
+/// WAL repair groups and their stable mutation lock.
+pub(crate) const WAL_FEC_SUFFIXES: [&str; 2] = ["-wal-fec", "-wal-fec.lock"];
+
 /// The engine-managed sidecar suffixes produced by br's fsqlite
 /// configuration — the classic `-wal`/`-shm`/`-journal` set plus the
-/// namespace-admission, WAL-durability-certificate and migration-state sidecars.
+/// namespace, WAL certificates, repair groups, FEC lock and migration state.
 ///
-/// This is deliberately scoped to the sidecars br can actually create: it
-/// does not enumerate fsqlite suffixes gated behind features br never
-/// enables (e.g. WAL-FEC `-wal-fec*`, `-wal-seg-*` segments, or the
-/// advisory `-lock-*` files fsqlite self-removes). If br ever turns on one
-/// of those features, add its suffix here and to the coverage tests so the
-/// temp-file reaper (#299) keeps up.
+/// fsqlite 0.5.1's native worker writes repair groups for committed WAL
+/// frames. Reset can reclaim every group, leaving an empty file. Its lock
+/// stays in place during checkpoint and moves only with the excluded family.
 pub(crate) fn db_sidecar_suffixes() -> impl Iterator<Item = &'static &'static str> {
-    DATABASE_SIDECAR_SUFFIXES.iter()
+    ["-wal", "-shm", "-journal"]
+        .iter()
+        .chain(FSQLITE_WAL_CERT_SIDECAR_SUFFIXES)
+        .chain(FSQLITE_NAMESPACE_SIDECAR_SUFFIXES)
+        .chain(&WAL_FEC_SUFFIXES)
+        .chain(&[".fsqlite-migration-state"])
 }
 
 /// Compact a database at `db_path` by writing a fresh copy via `VACUUM
@@ -3990,7 +3981,7 @@ pub(crate) fn recovery_dir_for_db_path(db_path: &Path, beads_dir: &Path) -> Path
         .join(RECOVERY_DIR_NAME)
 }
 
-fn database_family_paths(db_path: &Path) -> Vec<PathBuf> {
+pub(crate) fn database_family_paths(db_path: &Path) -> Vec<PathBuf> {
     std::iter::once(db_path.to_path_buf())
         .chain(db_sidecar_suffixes().map(|suffix| {
             let mut sidecar = db_path.as_os_str().to_os_string();
@@ -14719,8 +14710,10 @@ routing:
         let beads_dir = temp.path().join(".beads");
         let db_path = beads_dir.join("beads.db");
         fs::create_dir_all(&beads_dir).expect("create beads dir");
-        let planted: [(&str, &[u8]); 4] = [
+        let planted: [(&str, &[u8]); 6] = [
             ("-wal-cert", b"stale certificate"),
+            ("-wal-fec", b"retired groups"),
+            ("-wal-fec.lock", b""),
             ("-fsqlite-ns-gate", b"stale namespace gate"),
             ("-wal", b"stale frames"),
             (".fsqlite-migration-state", b"stale migration marker"),
@@ -14747,8 +14740,9 @@ routing:
             let backup = quarantined
                 .iter()
                 .find(|name| {
-                    name.starts_with(&format!("beads.db{suffix}."))
-                        && name.ends_with(".orphaned-sidecar")
+                    name.strip_suffix(".orphaned-sidecar")
+                        .and_then(|stamped| stamped.rsplit_once('.'))
+                        .is_some_and(|(original, _)| original == format!("beads.db{suffix}"))
                 })
                 .unwrap_or_else(|| panic!("{suffix} missing from {quarantined:?}"));
             assert_eq!(
@@ -14930,6 +14924,33 @@ routing:
         let warnings = missing_database_preservation_warnings(&journal_db_path);
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("journaled.db-journal"), "{warnings:?}");
+    }
+
+    #[test]
+    fn wal_fec_follows_database_backup_and_rollback() {
+        for original in [b"".as_slice(), b"repair groups"] {
+            let temp = TempDir::new().unwrap();
+            let db = temp.path().join("beads.db");
+            let fec = temp.path().join("beads.db-wal-fec");
+            let guard = temp.path().join("beads.db-wal-fec.lock");
+            let neighbor = temp.path().join("beads.db-wal-fec.notes");
+            fs::write(&db, b"original").unwrap();
+            fs::write(&fec, original).unwrap();
+            fs::write(&guard, []).unwrap();
+            fs::write(&neighbor, b"unrelated").unwrap();
+
+            let backup = move_database_family_to_recovery(&db, temp.path(), "stamp").unwrap();
+            assert!(!fec.exists() && !guard.exists());
+            assert_eq!(backup.verified_files.len(), 3);
+            fs::write(&db, b"replacement").unwrap();
+            fs::write(&fec, b"new generation").unwrap();
+            fs::write(&guard, b"new guard").unwrap();
+            restore_database_family_after_failed_rebuild(&backup).unwrap();
+            assert_eq!(fs::read(db).unwrap(), b"original");
+            assert_eq!(fs::read(fec).unwrap(), original);
+            assert!(fs::read(guard).unwrap().is_empty());
+            assert_eq!(fs::read(neighbor).unwrap(), b"unrelated");
+        }
     }
 
     #[test]

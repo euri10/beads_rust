@@ -37,6 +37,7 @@ except ImportError:
     fcntl = None
 
 SUFFIXES = ("", "-wal", "-shm", "-journal", "-wal-cert", "-wal-cert-head",
+            "-wal-fec", "-wal-fec.lock",
             "-ns", "-fsqlite-ns-gate", "-fsqlite-ns-use", ".fsqlite-migration-state")
 DEFAULT_MAX_BYTES = 1024 * 1024 * 1024
 CHUNK = 1024 * 1024

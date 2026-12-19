@@ -3169,15 +3169,15 @@ fn classify_path_kind(path: &Path) -> Result<FilesystemPathKind> {
     }
 }
 
-fn database_sidecar_paths(db_path: &Path) -> [(PathBuf, &'static str); 3] {
-    let db_string = db_path.to_string_lossy();
+fn database_sidecar_paths(db_path: &Path) -> [(PathBuf, &'static str); 5] {
+    let [fec, lock] = crate::config::WAL_FEC_SUFFIXES
+        .map(|suffix| crate::storage::sqlite::database_sidecar_path(db_path, suffix));
     [
-        (PathBuf::from(format!("{db_string}-wal")), "WAL"),
-        (PathBuf::from(format!("{db_string}-shm")), "SHM"),
-        (
-            PathBuf::from(format!("{db_string}-journal")),
-            "rollback journal",
-        ),
+        (sqlite_wal_sidecar_path(db_path), "WAL"),
+        (sqlite_shm_sidecar_path(db_path), "SHM"),
+        (sqlite_journal_sidecar_path(db_path), "rollback journal"),
+        (fec, "WAL-FEC"),
+        (lock, "WAL-FEC lock"),
     ]
 }
 
@@ -5847,38 +5847,12 @@ fn fsqlite_namespace_sidecar_paths(db_path: &Path) -> Vec<PathBuf> {
         .collect()
 }
 
-/// The parallel-WAL durability-certificate sidecars (`-wal-cert`,
-/// `-wal-cert-head`) fsqlite 0.2+ retains next to the classic `-wal` file.
-fn fsqlite_wal_cert_sidecar_paths(db_path: &Path) -> Vec<PathBuf> {
-    crate::config::FSQLITE_WAL_CERT_SIDECAR_SUFFIXES
-        .iter()
-        .map(|suffix| {
-            let mut sidecar = db_path.as_os_str().to_os_string();
-            sidecar.push(suffix);
-            PathBuf::from(sidecar)
-        })
-        .collect()
-}
-
 fn existing_sqlite_family_paths_for_legacy_op(db_path: &Path) -> Vec<PathBuf> {
     let mut paths = vec![db_path.to_path_buf()];
-    // fsqlite 0.3.6+ engine-upgrade bookkeeping lives beside the DB and
-    // belongs to the same mutation-audit family.
-    let migration_state = {
-        let mut sidecar = db_path.as_os_str().to_os_string();
-        sidecar.push(".fsqlite-migration-state");
-        PathBuf::from(sidecar)
-    };
-    let sidecars = [
-        sqlite_wal_sidecar_path(db_path),
-        sqlite_shm_sidecar_path(db_path),
-        sqlite_journal_sidecar_path(db_path),
-        migration_state,
-    ]
-    .into_iter()
-    .chain(fsqlite_namespace_sidecar_paths(db_path))
-    .chain(fsqlite_wal_cert_sidecar_paths(db_path));
-    for sidecar in sidecars {
+    for sidecar in crate::config::database_family_paths(db_path)
+        .into_iter()
+        .skip(1)
+    {
         if fs::symlink_metadata(&sidecar)
             .is_ok_and(|metadata| metadata.is_file() && !metadata.file_type().is_symlink())
         {
@@ -7353,6 +7327,8 @@ const INNER_GITIGNORE_EXPECTATIONS: &[InnerGitignoreExpectation] = &[
             "beads.db-wal",
             "beads.db-wal-cert",
             "beads.db-wal-cert-head",
+            "beads.db-wal-fec",
+            "beads.db-wal-fec.lock",
         ],
     },
     InnerGitignoreExpectation {
@@ -26642,15 +26618,43 @@ mod tests {
     }
 
     #[test]
+    fn wal_fec_sidecars_are_optional_but_must_be_regular_and_belong_to_a_database() {
+        let temp = TempDir::new().unwrap();
+        let db = temp.path().join("beads.db");
+        let fec = temp.path().join("beads.db-wal-fec");
+        let guard = temp.path().join("beads.db-wal-fec.lock");
+        fs::write(&fec, []).unwrap();
+        fs::write(&guard, []).unwrap();
+        assert_eq!(
+            inspect_database_sidecars(&db)
+                .unwrap()
+                .quarantine_candidates,
+            [fec.clone(), guard.clone()]
+        );
+        fs::write(&db, b"db").unwrap();
+        assert!(inspect_database_sidecars(&db).unwrap().findings.is_empty());
+        fs::write(&fec, b"groups").unwrap();
+        assert!(inspect_database_sidecars(&db).unwrap().findings.is_empty());
+        assert_eq!(
+            existing_sqlite_family_paths_for_legacy_op(&db),
+            [db, fec, guard]
+        );
+        let other = temp.path().join("other.db");
+        fs::write(&other, b"db").unwrap();
+        fs::create_dir(temp.path().join("other.db-wal-fec")).unwrap();
+        let inspection = inspect_database_sidecars(&other).unwrap();
+        assert!(inspection.findings[0].contains("WAL-FEC sidecar"));
+    }
+
+    #[test]
     fn test_existing_sqlite_family_paths_for_legacy_op_includes_only_existing_sidecars() {
         let temp = TempDir::new().unwrap();
         let db_path = temp.path().join("beads.db");
         let wal_path = sqlite_wal_sidecar_path(&db_path);
         let shm_path = sqlite_shm_sidecar_path(&db_path);
         let journal_path = sqlite_journal_sidecar_path(&db_path);
-        let wal_cert_paths = fsqlite_wal_cert_sidecar_paths(&db_path);
-        let wal_cert_path = wal_cert_paths[0].clone();
-        let wal_cert_head_path = wal_cert_paths[1].clone();
+        let wal_cert_path = temp.path().join("beads.db-wal-cert");
+        let wal_cert_head_path = temp.path().join("beads.db-wal-cert-head");
 
         fs::write(&db_path, b"db").unwrap();
         fs::write(&wal_path, b"wal").unwrap();
