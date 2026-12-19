@@ -3071,6 +3071,18 @@ mod tests {
             "{}",
             String::from_utf8_lossy(&init.stderr)
         );
+        // Raw byte equality requires a transform-free checkout, even when
+        // the developer's global core.autocrlf is "input".
+        let config = Command::new("git")
+            .args(["config", "--local", "core.autocrlf", "false"])
+            .current_dir(temp.path())
+            .output()
+            .expect("configure fixture line endings");
+        assert!(
+            config.status.success(),
+            "{}",
+            String::from_utf8_lossy(&config.stderr)
+        );
         let add = Command::new("git")
             .arg("add")
             .arg("--")
