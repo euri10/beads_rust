@@ -2172,8 +2172,8 @@ mod tests {
     };
     #[cfg(unix)]
     use super::{
-        MAX_CAPTURE_BYTES_PER_STREAM, PathScope, ResolvedGitTarget, WorktreeState,
-        collect_git_export_status, run_git_probe_with_program,
+        MAX_CAPTURE_BYTES_PER_STREAM, PathScope, ProbeOutput, ResolvedGitTarget, WorktreeState,
+        collect_git_export_status, run_bounded_capture, run_git_probe_with_program,
     };
     use std::ffi::OsStr;
     #[cfg(unix)]
@@ -2937,34 +2937,48 @@ mod tests {
     }
 
     #[cfg(unix)]
-    fn executable_script(dir: &Path, name: &str, body: &str) -> std::path::PathBuf {
-        use std::os::unix::fs::PermissionsExt;
-        let path = dir.join(name);
-        fs::write(&path, body).expect("write script");
-        let mut permissions = fs::metadata(&path).expect("script metadata").permissions();
-        permissions.set_mode(0o700);
-        fs::set_permissions(&path, permissions).expect("make script executable");
-        path
+    fn shell_probe(dir: &Path, body: &str, deadline: Instant) -> Result<ProbeOutput, ProbeFailure> {
+        // A concurrent fork can inherit a freshly written script's writable
+        // descriptor until exec, making direct execution fail with ETXTBSY.
+        let mut command = Command::new("/bin/sh");
+        command
+            .current_dir(dir)
+            .args(["-c", body])
+            .stdin(std::process::Stdio::null());
+        run_bounded_capture(&mut command, deadline)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_distinguishes_spawn_failure_from_missing_git() {
+        let temp = TempDir::new().expect("temp dir");
+        let dir = temp.path();
+        for (program, expected) in [
+            (dir.to_path_buf(), ProbeFailure::SpawnFailed),
+            (dir.join("absent"), ProbeFailure::GitUnavailable),
+        ] {
+            let result = run_git_probe_with_program(
+                program.as_os_str(),
+                dir,
+                &[],
+                Instant::now() + Duration::from_secs(2),
+            );
+            assert_eq!(result.expect_err("cannot execute probe"), expected);
+        }
     }
 
     #[cfg(unix)]
     #[test]
     fn probe_deadline_terminates_and_reaps_direct_child_with_bounded_capture() {
         let temp = TempDir::new().expect("temp dir");
-        let script = executable_script(
-            temp.path(),
-            "git-timeout",
-            "#!/bin/sh\nprintf 'started'\nprintf 'started' >&2\nwhile :; do :; done\n",
-        );
         let started = Instant::now();
-        let result = run_git_probe_with_program(
-            script.as_os_str(),
+        let result = shell_probe(
             temp.path(),
-            &[],
+            "printf 'started'; printf 'started' >&2; while :; do :; done",
             started + Duration::from_millis(75),
         );
         assert_eq!(
-            result.expect_err("flood must time out"),
+            result.expect_err("busy child must time out"),
             ProbeFailure::TimedOut
         );
         assert!(
@@ -2978,15 +2992,9 @@ mod tests {
     #[test]
     fn deadline_wins_when_success_is_observed_only_after_expiry() {
         let temp = TempDir::new().expect("temp dir");
-        let script = executable_script(
+        let result = shell_probe(
             temp.path(),
-            "git-late-success",
-            "#!/bin/sh\nsleep 0.05\nexit 0\n",
-        );
-        let result = run_git_probe_with_program(
-            script.as_os_str(),
-            temp.path(),
-            &[],
+            "sleep 0.05; exit 0",
             Instant::now() + Duration::from_millis(20),
         );
         assert_eq!(
@@ -2999,15 +3007,9 @@ mod tests {
     #[test]
     fn finite_oversized_output_is_rejected_by_hard_capture_cap() {
         let temp = TempDir::new().expect("temp dir");
-        let script = executable_script(
+        let result = shell_probe(
             temp.path(),
-            "git-oversized",
-            "#!/bin/sh\ni=0\nwhile [ \"$i\" -lt 4096 ]; do\n  printf '0123456789abcdef0123456789abcdef'\n  i=$((i + 1))\ndone\n",
-        );
-        let result = run_git_probe_with_program(
-            script.as_os_str(),
-            temp.path(),
-            &[],
+            "i=0; while [ \"$i\" -lt 4096 ]; do printf '0123456789abcdef0123456789abcdef'; i=$((i + 1)); done",
             Instant::now() + Duration::from_secs(2),
         );
         assert_eq!(
@@ -3022,23 +3024,10 @@ mod tests {
     fn inherited_descendant_output_descriptors_do_not_delay_return() {
         let temp = TempDir::new().expect("temp dir");
         let marker = temp.path().join("descendant-finished");
-        let marker_text = marker
-            .to_str()
-            .expect("temporary test path must be UTF-8 for shell fixture");
-        assert!(
-            !marker_text.contains('\''),
-            "temporary test path must not require shell quote escaping"
-        );
-        let script_body = format!(
-            "#!/bin/sh\n(sleep 0.8; printf 'done' > '{marker_text}') &\nprintf 'direct child done'\nexit 0\n"
-        );
-        let script = executable_script(temp.path(), "git-inherited-descriptors", &script_body);
-
         let started = Instant::now();
-        let output = run_git_probe_with_program(
-            script.as_os_str(),
+        let output = shell_probe(
             temp.path(),
-            &[],
+            "(sleep 0.8; printf 'done' > descendant-finished) & printf 'direct child done'",
             started + Duration::from_secs(2),
         )
         .expect("direct child should complete successfully");
