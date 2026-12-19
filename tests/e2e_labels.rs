@@ -12,6 +12,8 @@ use common::harness::{
     parse_created_id as harness_parse_id,
 };
 use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
 fn parse_created_id(stdout: &str) -> String {
     let line = stdout.lines().next().unwrap_or("");
@@ -778,10 +780,57 @@ fn e2e_harness_label_list_all_fresh() {
     ws.finish(true);
 }
 
+fn corpus_json(root: &Path, args: &[&str]) -> Value {
+    let output = std::process::Command::new(assert_cmd::cargo::cargo_bin!("br"))
+        .current_dir(root)
+        .env_clear()
+        .env("HOME", root)
+        .env("BEADS_DIR", root.join(".beads"))
+        .args(args)
+        .output()
+        .expect("run corpus command");
+    assert!(
+        output.status.success(),
+        "{args:?}: {} {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    serde_json::from_slice(&output.stdout).expect("corpus command JSON")
+}
+
+fn label_memberships(root: &Path) -> BTreeMap<String, BTreeSet<String>> {
+    let page = corpus_json(
+        root,
+        &[
+            "list",
+            "--no-auto-import",
+            "--status",
+            "all",
+            "--fields",
+            "id,status,labels",
+            "--limit",
+            "0",
+            "--json",
+        ],
+    );
+    assert_eq!(page["has_more"], false);
+    let mut members = BTreeMap::<String, BTreeSet<String>>::new();
+    for issue in page["issues"].as_array().unwrap() {
+        if issue["status"] != "tombstone" {
+            for label in issue["labels"].as_array().unwrap() {
+                members
+                    .entry(label.as_str().unwrap().to_owned())
+                    .or_default()
+                    .insert(issue["id"].as_str().unwrap().to_owned());
+            }
+        }
+    }
+    members
+}
+
 /// Test label list-all with real dataset (beads_rust)
 #[test]
 fn e2e_harness_label_list_all_real_dataset() {
-    use std::process::Command;
     let _log = common::test_log("e2e_harness_label_list_all_real_dataset");
 
     let Some(isolated) =
@@ -791,49 +840,15 @@ fn e2e_harness_label_list_all_real_dataset() {
         return;
     };
 
-    // Run list-all on the isolated dataset
-    let output = Command::new(assert_cmd::cargo::cargo_bin!("br"))
-        .args(["label", "list-all", "--json"])
-        .current_dir(isolated.workspace_root())
-        .env("NO_COLOR", "1")
-        .output()
-        .expect("run br label list-all");
-
-    let stdout = String::from_utf8_lossy(&output.stdout).to_string();
-    let stderr = String::from_utf8_lossy(&output.stderr).to_string();
-
-    // Verify exit code
-    assert!(
-        output.status.success(),
-        "label list-all failed on real dataset: {stderr}"
-    );
-
-    // Verify JSON output shape
-    let payload = harness_extract_json(&stdout);
-    let result: Value = serde_json::from_str(&payload).expect("list-all json from real dataset");
-
-    assert!(result.is_array(), "list-all should return array");
-    let labels = result.as_array().unwrap();
-
-    // Verify schema: each label has 'label' and 'count' fields
-    // Note: dataset may or may not have labels depending on its state
-    for label in labels {
-        assert!(
-            label.get("label").is_some(),
-            "label should have 'label' field"
-        );
-        assert!(
-            label.get("count").is_some(),
-            "label should have 'count' field"
-        );
-        // count should be a positive number
-        if let Some(count) = label.get("count").and_then(serde_json::Value::as_i64) {
-            assert!(count >= 1, "label count should be >= 1");
-        }
-    }
-
-    // Log result for debugging
-    eprintln!("Found {} labels in beads_rust dataset", labels.len());
+    // Both reads inspect the migrated database, even when the export is newer.
+    let root = isolated.workspace_root();
+    let expected: Vec<_> = label_memberships(root)
+        .into_iter()
+        .map(|(label, ids)| serde_json::json!({"label": label, "count": ids.len()}))
+        .collect();
+    assert!(!expected.is_empty(), "expected a labeled corpus");
+    let labels = corpus_json(root, &["label", "list-all", "--no-auto-import", "--json"]);
+    assert_eq!(labels, Value::Array(expected));
 }
 
 /// Test label rename with TestWorkspace harness (fresh workspace with artifacts)
