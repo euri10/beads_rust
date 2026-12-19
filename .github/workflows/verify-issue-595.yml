@@ -42,13 +42,13 @@ jobs:
           persist-credentials: false
 
       - name: Install the repository's pinned Rust toolchain
-        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # Reviewed 2026-10-09 snapshot
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # upstream snapshot 2026-12-10
         with:
           toolchain: nightly-2026-08-31
           components: rustfmt, clippy
 
       - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # Reviewed 2026-08-17 snapshot
+        uses: Swatinem/rust-cache@eedcf2fb1c22f010a0eb66b92f378c110977f266 # upstream snapshot 2026-11-14
 
       - name: Check formatting
         run: cargo fmt --all -- --check
