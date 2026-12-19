@@ -4240,174 +4240,92 @@ fn e2e_write_lock_resumed_within_deadline_applies_once() {
     assert_upstream_sqlite_integrity_ok(&root, "paused writer within budget");
 }
 
-/// Flat doctor surfaces must classify a genuinely held advisory lock before
-/// live inspection, without using inode age or recommending inode replacement.
+/// Observations use a private snapshot. Only applying a repair needs the
+/// original workspace's write lock (docs/CLI_REFERENCE.md, Doctor).
 #[test]
 #[cfg(unix)]
-#[allow(clippy::incompatible_msrv)]
-#[allow(clippy::too_many_lines)]
 fn e2e_doctor_reports_live_write_lock_without_mutating_workspace() {
     use std::os::unix::fs::MetadataExt;
 
     let _log = common::test_log("e2e_doctor_reports_live_write_lock_without_mutating_workspace");
     let temp_dir = isolated_temp_dir("temp dir");
     let root = temp_dir.path().to_path_buf();
-
     let init = run_br_in_dir(&root, ["init"]);
-    assert!(init.success, "init failed: {}", init.stderr);
+    assert!(init.success, "{init:?}");
     let seed = run_br_in_dir(&root, ["create", "Lock evidence seed", "--json"]);
-    assert!(seed.success, "seed failed: {}", seed.stderr);
+    assert!(seed.success, "{seed:?}");
 
     let lock_path = root.join(".beads/.write.lock");
-    let db_path = root.join(".beads/beads.db");
-    let jsonl_path = root.join(".beads/issues.jsonl");
-    let db_before = fs::read(&db_path).expect("read database before contention");
-    let jsonl_before = fs::read(&jsonl_path).expect("read JSONL before contention");
-    let inode_before = fs::metadata(&lock_path).expect("stat lock").ino();
+    let database = database_payload_bytes(&root);
+    let export = root.join(".beads/issues.jsonl");
+    let before = fs::read(&export).unwrap();
+    let write_lock = beads_rust::sync::blocking_write_lock(&root.join(".beads")).unwrap();
+    let inode = write_lock.metadata().unwrap().ino();
 
-    let write_lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&lock_path)
-        .expect("open .write.lock");
-    write_lock.lock().expect("hold .write.lock");
-
-    for (args, robot_triage) in [
-        (vec!["--lock-timeout", "0", "doctor", "--json"], false),
-        (
-            vec!["--lock-timeout", "0", "doctor", "--robot-triage"],
-            true,
-        ),
-        (
-            vec![
-                "--lock-timeout",
-                "0",
-                "doctor",
-                "--robot-triage",
-                "--repair",
-            ],
-            true,
-        ),
-        (
-            vec![
-                "--lock-timeout",
-                "0",
-                "doctor",
-                "--robot-triage",
-                "--repair-indexes",
-            ],
-            true,
-        ),
+    let doctor = |flags: &[&str], expected| {
+        let args = ["--lock-timeout", "0", "doctor"]
+            .into_iter()
+            .chain(flags.iter().copied());
+        let result = run_br_in_dir(&root, args);
+        assert_eq!(result.exit_code, Some(expected), "{flags:?}: {result:?}");
+        assert_eq!(fs::metadata(&lock_path).unwrap().ino(), inode);
+        assert!(database_payload_bytes(&root) == database, "{flags:?}");
+        assert_eq!(fs::read(&export).unwrap(), before, "{flags:?}");
+        serde_json::from_str::<serde_json::Value>(&result.stdout).unwrap()
+    };
+    let inspect = || {
+        let report = doctor(&["--json"], 0);
+        assert_eq!(report["ok"], true);
+        assert_eq!(report["workspace_health"], "healthy");
+        let lock = report["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|check| check["name"] == "write_lock")
+            .unwrap();
+        assert_eq!(lock["status"], "ok");
+        assert_eq!(lock["details"]["reason"], "persistent_advisory_inode");
+    };
+    inspect();
+    for flags in [
+        &["--robot-triage"][..],
+        &["--robot-triage", "--repair"],
+        &["--robot-triage", "--repair-indexes"],
     ] {
-        let doctor = run_br_in_dir(&root, args);
-        assert!(
-            !doctor.success,
-            "doctor must not inspect through a live owner: stdout={} stderr={}",
-            doctor.stdout, doctor.stderr
-        );
-        assert_eq!(
-            doctor.exit_code,
-            Some(5),
-            "process status must agree with the typed payload: stdout={} stderr={}",
-            doctor.stdout,
-            doctor.stderr
-        );
-        let payload: serde_json::Value =
-            serde_json::from_str(&doctor.stdout).expect("typed doctor startup JSON");
-        assert_eq!(payload["exit_code"], 5, "{payload}");
-        assert_eq!(payload["code"], "concurrency_lost", "{payload}");
-        assert_eq!(payload["inspection_state"], "not_started", "{payload}");
-        assert!(
-            payload.get("workspace_health").is_none(),
-            "uninspected workspace must not receive a health value: {payload}"
-        );
-        if robot_triage {
-            assert_eq!(
-                payload["schema_version"], "br.doctor.triage.v1",
-                "{payload}"
-            );
-            for key in [
-                "summary",
-                "findings",
-                "actions_planned",
-                "recommended_command",
-                "capabilities_url",
-                "robot_docs_command",
-                "quick_ref",
-            ] {
-                assert!(
-                    payload.get(key).is_some(),
-                    "robot triage contract is missing {key}: {payload}"
-                );
-            }
-            assert_eq!(payload["quick_ref"]["healthy"], 0, "{payload}");
-            assert_eq!(payload["quick_ref"]["warn"], 1, "{payload}");
-            assert_eq!(payload["quick_ref"]["error"], 0, "{payload}");
-            assert_eq!(
-                payload["findings"][0]["id"], "fm-concurrency_primitives-orphaned-write-lock",
-                "{payload}"
-            );
-            assert_eq!(payload["reason"], "live_owner", "{payload}");
-        } else {
-            assert_eq!(payload["checks"][0]["name"], "write_lock", "{payload}");
-            assert_eq!(
-                payload["checks"][0]["details"]["reason"], "live_owner",
-                "{payload}"
-            );
-            assert_eq!(
-                payload["checks"][0]["details"]["finding_id"],
-                "fm-concurrency_primitives-orphaned-write-lock",
-                "{payload}"
-            );
-            assert!(
-                payload["checks"][0]["details"]["remediation"]
-                    .as_str()
-                    .is_some_and(|message| message.contains("do not move or delete")),
-                "{payload}"
-            );
+        let triage = doctor(flags, 0);
+        assert_eq!(triage["schema_version"], "br.doctor.triage.v1");
+        assert_eq!(triage["summary"], "workspace healthy");
+        assert_eq!(triage["findings"], serde_json::json!([]));
+        assert_eq!(triage["actions_planned"], serde_json::json!([]));
+        assert!(triage["quick_ref"]["healthy"].as_u64().unwrap() > 0);
+        assert_eq!(triage["quick_ref"]["warn"], 0);
+        assert_eq!(triage["quick_ref"]["error"], 0);
+        for key in [
+            "recommended_command",
+            "capabilities_url",
+            "robot_docs_command",
+        ] {
+            assert!(triage[key].is_string(), "{key}: {triage}");
         }
-        assert_eq!(
-            fs::metadata(&lock_path)
-                .expect("stat lock after doctor")
-                .ino(),
-            inode_before,
-            "doctor must not replace the lock inode"
-        );
-        assert_eq!(
-            fs::read(&db_path).expect("read database after contention"),
-            db_before,
-            "doctor must not inspect or mutate the database after lock refusal"
-        );
-        assert_eq!(
-            fs::read(&jsonl_path).expect("read JSONL after contention"),
-            jsonl_before,
-            "doctor must not mutate JSONL after lock refusal"
-        );
     }
 
-    drop(write_lock);
-    let recovery = run_br_in_dir(&root, ["doctor", "--json"]);
-    assert!(
-        matches!(recovery.exit_code, Some(0 | 1)),
-        "doctor should resume inspection after owner release without a hard failure: \
-         exit={:?} stdout={} stderr={}",
-        recovery.exit_code,
-        recovery.stdout,
-        recovery.stderr
-    );
-    let payload: serde_json::Value =
-        serde_json::from_str(&recovery.stdout).expect("recovery doctor JSON");
-    let lock_check = payload["checks"]
-        .as_array()
-        .and_then(|checks| checks.iter().find(|check| check["name"] == "write_lock"))
-        .expect("write_lock check after recovery");
-    assert_eq!(lock_check["status"], "ok", "{lock_check}");
-    assert_eq!(
-        lock_check["details"]["reason"], "persistent_advisory_inode",
-        "{lock_check}"
-    );
+    for repair in ["--repair", "--repair-indexes"] {
+        let preview = doctor(&["--json", repair, "--dry-run"], 0);
+        assert_eq!(preview["dry_run"], true);
+        assert_eq!(preview["repaired"], false);
+
+        let refusal = doctor(&["--json", repair], 5);
+        assert_eq!(refusal["ok"], false);
+        assert_eq!(refusal["code"], "concurrency_lost");
+        assert_eq!(refusal["exit_code"], 5);
+        assert_eq!(refusal["lock_path"], lock_path.to_string_lossy().as_ref());
+        assert!(refusal["message"].as_str().unwrap().contains(repair));
+        assert!(refusal.get("workspace_health").is_none());
+    }
+    write_lock.unlock().unwrap();
+    inspect();
+    let created = run_br_in_dir(&root, ["create", "Writer after release", "--json"]);
+    assert!(created.success, "{created:?}");
 }
 
 /// GitHub #535: exercise the complete explicit no-op import, including relation
