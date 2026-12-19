@@ -632,9 +632,14 @@ fn comment_revision_alias_import_enrolls_before_rekey_and_respects_later_suppres
     alias.comments[0].revision = None;
     let mut storage = SqliteStorage::open_memory().unwrap();
     store_revision_fixture(&storage, &target);
+    assert_eq!(
+        storage.get_issue(&target.id).unwrap().unwrap().content_hash,
+        Some(target.compute_content_hash())
+    );
     write_revision_records(&path, &[alias.clone()]);
     import_from_jsonl(&mut storage, &path, &ImportConfig::default(), Some("test")).unwrap();
     let saved = storage.get_comments(&target.id).unwrap();
+    assert!(storage.get_issue(&alias.id).unwrap().is_none());
     assert_eq!(saved.len(), 1);
     let mut expected = alias.comments.clone();
     normalize_comment_revisions(&mut expected).unwrap();
@@ -810,6 +815,9 @@ fn comment_revision_alias_join_applies_all_terminal_evidence_before_active_confl
                     assert_eq!(current.len(), 1);
                     assert_eq!(current[0].id, original.comments[0].id);
                     assert!(comments_sync_equal(&current, &removed.comments));
+                    for alias in &records {
+                        assert!(storage.get_issue(&alias.id).unwrap().is_none());
+                    }
                 }
             }
         }

@@ -22859,10 +22859,12 @@ impl SqliteStorage {
         let issue_type_str = issue.issue_type.as_str();
 
         vec![
-            issue
-                .content_hash
-                .as_deref()
-                .map_or(SqliteValue::Null, SqliteValue::from),
+            // Standalone upserts can receive wire rows without the derived
+            // hash. A NULL here makes later aliases look like new owners.
+            issue.content_hash.as_deref().map_or_else(
+                || SqliteValue::from(issue.compute_content_hash()),
+                SqliteValue::from,
+            ),
             SqliteValue::from(issue.title.as_str()),
             SqliteValue::from(issue.description.as_deref().unwrap_or("")),
             SqliteValue::from(issue.design.as_deref().unwrap_or("")),
