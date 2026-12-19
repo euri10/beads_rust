@@ -4877,8 +4877,7 @@ mod tests {
     #[test]
     fn capture_returns_a_complete_generation_while_a_writer_replaces_the_source() {
         use std::fmt::Write as _;
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::mpsc::sync_channel;
 
         let (_temp, beads_dir) = setup_test_beads_dir();
         let path = beads_dir.join("issues.jsonl");
@@ -4902,34 +4901,41 @@ mod tests {
             .collect::<Vec<_>>();
         std::fs::write(&path, &generations[0]).expect("write first generation");
 
-        let stop = Arc::new(AtomicBool::new(false));
+        // Race one rename against each capture. An unbounded writer can
+        // legitimately exhaust every retry (covered by the refusal test).
+        let (publish, requests) = sync_channel(0);
         let writer = {
-            let stop = Arc::clone(&stop);
             let path = path.clone();
             let staged = beads_dir.join("issues.jsonl.tmp");
             std::thread::spawn(move || {
                 let mut published = 0_usize;
-                while !stop.load(Ordering::Relaxed) {
-                    std::fs::write(&staged, &generations[published % 2]).expect("stage");
+                for () in requests {
+                    std::fs::write(&staged, &generations[(published + 1) % 2]).expect("stage");
                     std::fs::rename(&staged, &path).expect("publish");
                     published += 1;
-                    std::thread::sleep(std::time::Duration::from_millis(1));
                 }
                 published
             })
         };
 
         let captured = (0..200)
-            .map(|_| capture_optional_jsonl_source_snapshot(&path))
+            .map(|_| {
+                publish.send(()).expect("start concurrent replacement");
+                capture_optional_jsonl_source_snapshot(&path)
+            })
             .collect::<Vec<_>>();
-        stop.store(true, Ordering::Relaxed);
+        drop(publish);
         let published = writer.join().expect("writer thread");
 
-        assert!(published > 1, "the writer must actually race the reads");
+        assert_eq!(published, 200);
         for result in captured {
             let snapshot = result
                 .expect("a capture racing atomic replacements succeeds")
                 .expect("the source exists");
+            assert_eq!(
+                crate::util::hex_encode(&Sha256::digest(snapshot_text(&snapshot))),
+                snapshot.raw_sha256()
+            );
             assert!(
                 digests.iter().any(|digest| digest == snapshot.raw_sha256()),
                 "every capture is one complete generation"
