@@ -24,6 +24,7 @@ use common::cli::{BrRun, BrWorkspace, parse_created_id, run_br_with_env};
 use regex::Regex;
 use std::collections::BTreeMap;
 use std::fs;
+use std::process::Command;
 use std::sync::LazyLock;
 
 const README: &str = include_str!("../README.md");
@@ -248,6 +249,44 @@ impl BlockRunner {
         run_br_with_env(&self.workspace, args.iter().copied(), env, label)
     }
 
+    fn git(&self, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .current_dir(&self.workspace.root)
+            .env("HOME", &self.workspace.root)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .env_remove("GIT_INDEX_FILE")
+            .env_remove("GIT_CONFIG_GLOBAL")
+            .args(args)
+            .output()
+            .expect("run git");
+        assert!(
+            output.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8(output.stdout).expect("UTF-8 Git output")
+    }
+
+    fn verify_selection(&self, selected: &[&str]) {
+        assert_eq!(selected.len(), 2);
+        assert_ne!(selected[0], selected[1]);
+        for path in [".beads/issues.jsonl", ".beads/issues.history.jsonl"] {
+            let staged = self.git(&["show", &format!(":{path}")]);
+            let working = fs::read_to_string(self.workspace.root.join(path)).unwrap();
+            for id in &self.pool {
+                let quoted = format!(r#""{id}""#);
+                assert!(working.contains(&quoted), "missing working {id} in {path}");
+                assert_eq!(
+                    staged.contains(&quoted),
+                    selected.contains(&id.as_str()),
+                    "unexpected selection for {id} in {path}"
+                );
+            }
+        }
+    }
+
     /// Map a README placeholder id to a real issue, creating the pool of
     /// example issues on first use.
     fn resolve_placeholder(&mut self, placeholder: &str, label: &str) -> String {
@@ -325,6 +364,24 @@ fn readme_bash_examples_exit_as_documented() {
         let block_has_init = commands.iter().any(|c| c.text.starts_with("br init"));
         let label = format!("readme_block_{block_line}");
         let mut runner = BlockRunner::new(!block_has_init, &label);
+        if let Some(stage) = commands
+            .iter()
+            .find(|c| c.text.starts_with("br sync --stage"))
+        {
+            // Create the two selected and two unrelated issues before the documented flush.
+            runner.substitute(&stage.text, &label);
+            let outside = runner.run(
+                &["sync", "--stage", &runner.pool[0], &runner.pool[1]],
+                &[],
+                "stage_without_git",
+            );
+            assert_eq!(outside.status.code(), Some(8), "{outside:?}");
+            assert!(
+                outside.stderr.contains("git: locate worktree"),
+                "{outside:?}"
+            );
+            runner.git(&["init", "-q", "-b", "main"]);
+        }
         if commands
             .iter()
             .any(|c| c.text.starts_with("br capacity exempt"))
@@ -379,6 +436,11 @@ fn readme_bash_examples_exit_as_documented() {
                 example.line
             );
             let run = runner.run(&argv, &env, &format!("{label}_l{}", example.line));
+            if let ["sync", "--stage", selected @ ..] = argv.as_slice()
+                && run.status.success()
+            {
+                runner.verify_selection(selected);
+            }
             if argv.first() == Some(&"init") {
                 runner.initialized = runner.initialized || run.status.success();
             }
