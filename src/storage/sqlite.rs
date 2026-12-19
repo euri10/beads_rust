@@ -23908,7 +23908,17 @@ impl SqliteStorage {
                 .map(|issue| (issue.id.clone(), issue))
                 .collect::<HashMap<_, _>>();
             let mut capacity_transitions = Vec::with_capacity(affected_ids.len());
+            let mut displaced_owners = Vec::new();
             for issue in kept {
+                // A different creation time means this ID now belongs to a
+                // different issue. The merge plan already moved the original
+                // owner's comments, including suppression, to its new ID.
+                if existing_by_id
+                    .get(&issue.id)
+                    .is_some_and(|local| local.created_at != issue.created_at)
+                {
+                    displaced_owners.push(issue.id.clone());
+                }
                 let from = existing_by_id
                     .get(&issue.id)
                     .map(|existing| existing.status.as_str().to_string());
@@ -24013,6 +24023,8 @@ impl SqliteStorage {
                 storage
                     .upsert_issue_for_import_with_source_repo_path_in_tx(issue, source_repo_path)?;
             }
+            // Never join the previous owner's comments into the new owner.
+            storage.delete_comments_for_import_issue_ids_in_tx(&displaced_owners)?;
             for issue in kept {
                 storage.sync_labels_for_import_in_tx(&issue.id, &issue.labels)?;
                 storage.sync_dependencies_for_import_in_tx(&issue.id, &issue.dependencies)?;
