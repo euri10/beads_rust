@@ -1271,18 +1271,20 @@ the newer local work while accepting unrelated newer JSONL updates. Use
 Timestamps cannot prove ancestry; br does not obtain one from Git.
 
 If you know the real common ancestor, write that version of the JSONL to a
-file and pass it with `--base`. br only reads the file, so you run Git
-yourself, for example with `issues.jsonl` holding the other side's version:
+file and pass it with `--base`. During a Git merge, run this from the repository
+root with `issues.jsonl` holding the other side's version. Choose an unused
+filename for the ancestor.
 
 ```bash
-git show "$(git merge-base HEAD MERGE_HEAD)":.beads/issues.jsonl > ../merge-base.jsonl
-br sync --merge --base ../merge-base.jsonl --allow-external-jsonl
+git show "$(git merge-base HEAD MERGE_HEAD)":.beads/issues.jsonl > merge-base.jsonl &&
+br sync --merge --base merge-base.jsonl --allow-external-jsonl
 ```
 
 With a supplied ancestor the ordinary three-way rules apply: a row the
 ancestor holds but the JSONL lacks was deleted on that side, and a change made
 only in the JSONL is taken without an `AmbiguousBase` stop. A path outside
-`.beads/` needs `--allow-external-jsonl`; a path inside `.git/` is refused.
+`.beads/` needs `--allow-external-jsonl`. Even with this flag, br refuses paths
+inside `.git/` and paths containing `..` components.
 
 Comment additions are combined by portable identity. Sequential edits follow
 their revision ancestry; concurrent active edits produce a conflict. Redaction

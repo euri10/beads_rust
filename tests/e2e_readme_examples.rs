@@ -287,6 +287,78 @@ impl BlockRunner {
         }
     }
 
+    fn prepare_merge(&self) -> (String, String) {
+        self.git(&["init", "-q", "-b", "main"]);
+        self.git(&["config", "user.name", "README"]);
+        self.git(&["config", "user.email", "readme@example.org"]);
+        let run = |args: &[&str], label| {
+            let result = self.run(args, &[], label);
+            assert!(result.status.success(), "{result:?}");
+            result.stdout.trim().to_owned()
+        };
+        let exports = [
+            "add",
+            "--",
+            ".beads/issues.jsonl",
+            ".beads/issues.history.jsonl",
+        ];
+        let common = run(&["q", "Common"], "common");
+        self.git(&exports);
+        self.git(&["commit", "-qm", "base"]);
+
+        // The local side has an unexported issue. Its sibling edits the
+        // common issue in a separate database and publishes the incoming pair.
+        let local = run(&["--no-auto-flush", "q", "Local"], "local");
+        let sibling = self.git(&["commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "local"]);
+        let db = ".beads/incoming.db";
+        run(&["--db", db, "sync", "--import-only"], "incoming_import");
+        run(
+            &["--db", db, "update", &common, "--title", "Incoming"],
+            "incoming_update",
+        );
+        self.git(&exports);
+        self.git(&["commit", "-qm", "incoming"]);
+        self.git(&["merge", "--no-commit", "--no-ff", sibling.trim()]);
+
+        assert!(README.contains(
+            r#"git show "$(git merge-base HEAD MERGE_HEAD)":.beads/issues.jsonl > merge-base.jsonl"#
+        ));
+        let base = self.git(&["merge-base", "HEAD", "MERGE_HEAD"]);
+        let ancestor = self.git(&["show", &format!("{}:.beads/issues.jsonl", base.trim())]);
+        fs::write(self.workspace.root.join("merge-base.jsonl"), ancestor).unwrap();
+        let traversal = self.run(
+            &[
+                "sync",
+                "--merge",
+                "--base",
+                "../merge-base.jsonl",
+                "--allow-external-jsonl",
+            ],
+            &[],
+            "traversal",
+        );
+        assert_eq!(traversal.status.code(), Some(7), "{traversal:?}");
+        assert!(
+            traversal.stderr.contains("traversal sequences"),
+            "{traversal:?}"
+        );
+        (common, local)
+    }
+
+    fn verify_merge(&self, (common, local): &(String, String)) {
+        let result = self.run(&["list", "--json"], &[], "merged");
+        assert!(result.status.success(), "{result:?}");
+        let issues = common::cli::parse_list_issues(&result.stdout);
+        assert_eq!(issues.len(), 2);
+        for (id, title) in [(common, "Incoming"), (local, "Local")] {
+            assert!(
+                issues
+                    .iter()
+                    .any(|issue| issue["id"] == id.as_str() && issue["title"] == title)
+            );
+        }
+    }
+
     /// Map a README placeholder id to a real issue, creating the pool of
     /// example issues on first use.
     fn resolve_placeholder(&mut self, placeholder: &str, label: &str) -> String {
@@ -435,7 +507,15 @@ fn readme_bash_examples_exit_as_documented() {
                 "README.md:{}: no br command in `{text}`",
                 example.line
             );
+            let merging = argv
+                .starts_with(&["sync", "--merge", "--base"])
+                .then(|| runner.prepare_merge());
             let run = runner.run(&argv, &env, &format!("{label}_l{}", example.line));
+            if let Some(ids) = merging
+                && run.status.success()
+            {
+                runner.verify_merge(&ids);
+            }
             if let ["sync", "--stage", selected @ ..] = argv.as_slice()
                 && run.status.success()
             {
