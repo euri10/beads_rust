@@ -2792,14 +2792,30 @@ pub const fn default_write_lock_timeout_ms() -> u64 {
     DEFAULT_WRITE_LOCK_TIMEOUT_MS
 }
 
+/// Exclusive JSONL sync authority. Dropping the guard releases the lock.
+#[derive(Debug)]
+#[must_use = "keep the guard alive through the sync operation"]
+pub struct SyncLock(File);
+
+impl Drop for SyncLock {
+    #[allow(clippy::incompatible_msrv)]
+    fn drop(&mut self) {
+        // A sibling thread can fork during export. Closing only our descriptor
+        // leaves that child holding the same lock until it execs.
+        if let Err(error) = self.0.unlock() {
+            tracing::warn!(%error, "JSONL sync unlock failed during teardown");
+        }
+    }
+}
+
 /// Try to acquire an exclusive advisory lock on `.beads/.sync.lock`.
 ///
-/// Returns the lock file on success. The lock is held until the returned
-/// `File` is dropped. If another process already holds the lock, returns
-/// `Ok(None)` (non-blocking). Lock-file open or OS lock errors are returned
-/// separately so callers do not confuse a broken lock path with contention.
+/// Returns a guard on success or `Ok(None)` immediately on contention.
+///
+/// # Errors
+/// Returns a configuration error if opening or locking the file fails.
 #[allow(clippy::incompatible_msrv)]
-pub fn try_sync_lock(beads_dir: &Path) -> Result<Option<File>> {
+pub fn try_sync_lock(beads_dir: &Path) -> Result<Option<SyncLock>> {
     let lock_path = beads_dir.join(".sync.lock");
     let file = OpenOptions::new()
         .read(true)
@@ -2814,7 +2830,7 @@ pub fn try_sync_lock(beads_dir: &Path) -> Result<Option<File>> {
             ))
         })?;
     match file.try_lock() {
-        Ok(()) => Ok(Some(file)),
+        Ok(()) => Ok(Some(SyncLock(file))),
         Err(TryLockError::WouldBlock) => Ok(None),
         Err(TryLockError::Error(err)) => Err(BeadsError::Config(format!(
             "Failed to acquire sync lock at {}: {err}",
@@ -23999,6 +24015,21 @@ mod tests {
             .expect("sync lock after release")
             .expect("uncontended lock should be acquired");
         drop(acquired);
+    }
+
+    #[test]
+    fn sync_lock_releases_even_with_an_inherited_descriptor() {
+        let dir = TempDir::new().unwrap();
+        let owner = try_sync_lock(dir.path()).unwrap().unwrap();
+        let inherited = owner.0.try_clone().unwrap();
+        assert!(try_sync_lock(dir.path()).unwrap().is_none());
+        drop(owner);
+        let next = try_sync_lock(dir.path())
+            .unwrap()
+            .expect("lock released before exec");
+        drop(inherited);
+        assert!(try_sync_lock(dir.path()).unwrap().is_none());
+        drop(next);
     }
 
     #[test]

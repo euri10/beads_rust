@@ -491,6 +491,24 @@ fn assert_discovery_surface(client: &mut McpClient) {
 /// by text, and read the structured items back through `show_issue` and the
 /// CLI.
 fn exercise_acceptance_over_mcp(client: &mut McpClient, root: &Path, id: &str) {
+    let owner = beads_rust::sync::try_sync_lock(&root.join(".beads"))
+        .unwrap()
+        .expect("acquire sync authority outside br serve");
+    let before = std::fs::read(root.join(".beads/issues.jsonl")).unwrap();
+    let error = client.tool_error(
+        "update_issue",
+        json!({"id": id, "add_acceptance": ["must not commit"]}),
+    );
+    assert_eq!(
+        error["data"]["error_type"], "SYNC_LOCK_UNAVAILABLE",
+        "{error}"
+    );
+    assert_eq!(
+        std::fs::read(root.join(".beads/issues.jsonl")).unwrap(),
+        before
+    );
+    drop(owner);
+
     let appended = client.call_tool(
         "update_issue",
         json!({"id": id, "add_acceptance": ["first criterion", "second criterion"]}),

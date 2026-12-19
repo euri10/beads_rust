@@ -4638,6 +4638,13 @@ mod tests {
 
         let ticked = call(json!({"id": "br-mcp-acceptance", "check_acceptance": ["second"]}))
             .expect("tick by text");
+        let exported: Value =
+            serde_json::from_slice(&fs::read(&state.jsonl_path).unwrap()).unwrap();
+        assert_eq!(exported["id"], "br-mcp-acceptance");
+        assert_eq!(
+            exported["acceptance_criteria"],
+            "- [ ] first criterion\n- [x] second criterion"
+        );
         let items = &ticked["acceptance_criteria"]["items"];
         assert_eq!(items[0]["checked"], false, "{ticked}");
         assert_eq!(items[1]["checked"], true, "{ticked}");
