@@ -4068,7 +4068,10 @@ fn e2e_mutating_command_fails_when_write_lock_path_unusable() {
         "{message}"
     );
     assert!(lock_path.is_dir());
-    assert!(database_payload_bytes(&root) == database);
+    assert!(
+        database_payload_bytes(&root) == database,
+        "refused create changed the database family"
+    );
     assert_eq!(fs::read(export).unwrap(), before);
 
     assert_eq!(
@@ -6720,6 +6723,143 @@ fn e2e_close_update_reopen_preserve_blocked_cache_integrity() {
     assert_doctor_healthy(&root);
 }
 
+// Doctor compares a private database snapshot with independently published
+// files. Cache refresh can also lag a committed edge while marked stale.
+fn mixed_doctor_result_is_expected(result: &BrResult) -> bool {
+    let Ok(report) = serde_json::from_str::<serde_json::Value>(&result.stdout) else {
+        return false;
+    };
+    let audit = &report["reliability_audit"];
+    let (Some(checks), Some(anomalies)) =
+        (report["checks"].as_array(), audit["anomalies"].as_array())
+    else {
+        return false;
+    };
+    let healthy = checks.iter().all(|check| check["status"] == "ok");
+    let health = if anomalies.is_empty() {
+        "healthy"
+    } else {
+        "degraded"
+    };
+    if checks.is_empty()
+        || contains_integrity_failure_signal(&result.stderr)
+        || report["ok"] != healthy
+        || result.exit_code != Some(i32::from(!healthy))
+        || audit["source"] != "doctor.inspect"
+        || audit["health"] != health
+        || report["workspace_health"] != health
+        || audit["anomaly_count"] != anomalies.len()
+        || (healthy && !anomalies.is_empty())
+    {
+        return false;
+    }
+    let has_code = |code: &str| anomalies.iter().any(|entry| entry["code"] == code);
+    let stale = has_code("blocked_cache_stale");
+    let conflict = has_code("snapshot_conflict");
+    let has_check = |name: &str| checks.iter().any(|check| check["name"] == name);
+    let inspected = has_check("sqlite.integrity_check") && has_check("sqlite3.integrity_check");
+    if conflict != has_check("db.snapshot") || !(conflict || inspected) {
+        return false;
+    }
+    let expected_audit = anomalies.iter().all(|entry| {
+        entry["severity"] == "degraded"
+            && match entry["code"].as_str() {
+                Some(
+                    "db_jsonl_count_mismatch"
+                    | "db_jsonl_id_set_mismatch"
+                    | "jsonl_newer"
+                    | "db_newer"
+                    | "snapshot_conflict",
+                ) => true,
+                Some(
+                    "blocked_cache_stale"
+                    | "blocked_cache_content_mismatch"
+                    | "ready_projection_content_mismatch",
+                ) => stale,
+                _ => false,
+            }
+    });
+    expected_audit
+        && checks.iter().all(|check| {
+            let message = check["message"].as_str().unwrap_or_default();
+            if contains_integrity_failure_signal(message) {
+                return false;
+            }
+            match (check["name"].as_str(), check["status"].as_str()) {
+                (Some(_), Some("ok"))
+                | (
+                    Some(
+                        "db.export_hash_cache"
+                        | "base_jsonl.missing_post_flush"
+                        | "counts.db_vs_jsonl"
+                        | "sync.metadata",
+                    ),
+                    Some("warn"),
+                ) => true,
+                (Some("db.recoverable_anomalies"), Some("warn")) => stale,
+                (Some("db.namespace_identity"), Some("warn")) => {
+                    message.contains("database is busy")
+                }
+                (Some("db.read_only_open_observational"), Some("warn")) => {
+                    check["details"]["blocked_by"] == "db.namespace_identity"
+                }
+                (Some("sync.merge_pending"), Some("error")) => {
+                    check["details"]["blocked_by"] == "db.namespace_identity"
+                        || (check["details"]["pending"] == "unknown"
+                            && message.contains("Sync conflict:"))
+                }
+                (Some("db.snapshot"), Some("error")) => conflict,
+                _ => false,
+            }
+        })
+}
+
+#[test]
+fn mixed_doctor_distinguishes_finding_ids_from_failures() {
+    let mut report = serde_json::json!({
+        "ok": false, "workspace_health": "degraded",
+        "reliability_audit": {"source":"doctor.inspect", "health":"degraded", "anomaly_count":1,
+            "anomalies":[{"code":"jsonl_newer","severity":"degraded"}]},
+        "checks":[
+            {"name":"sqlite3.integrity_check","status":"ok","details":{"finding_id":"fm-state_files-sqlite-page-malformed"}},
+            {"name":"sqlite.integrity_check","status":"ok"},
+            {"name":"sync.metadata","status":"warn"}
+        ]
+    });
+    let mut result = BrResult {
+        stdout: report.to_string(),
+        stderr: String::new(),
+        success: false,
+        exit_code: Some(1),
+        _duration: Duration::ZERO,
+    };
+    assert!(mixed_doctor_result_is_expected(&result));
+    result.stderr = "thread panicked".into();
+    assert!(!mixed_doctor_result_is_expected(&result));
+    result.stderr.clear();
+    result.stdout.pop();
+    assert!(!mixed_doctor_result_is_expected(&result));
+    report["checks"][0]["status"] = "error".into();
+    result.stdout = report.to_string();
+    assert!(!mixed_doctor_result_is_expected(&result));
+    report["checks"][0]["status"] = "ok".into();
+    report["reliability_audit"]["anomalies"][0]["code"] = "database_corrupt".into();
+    result.stdout = report.to_string();
+    assert!(!mixed_doctor_result_is_expected(&result));
+    report["reliability_audit"]["anomalies"][0]["code"] =
+        "ready_projection_content_mismatch".into();
+    result.stdout = report.to_string();
+    assert!(!mixed_doctor_result_is_expected(&result));
+    report["reliability_audit"]["anomaly_count"] = 2.into();
+    report["reliability_audit"]["anomalies"]
+        .as_array_mut()
+        .unwrap()
+        .push(serde_json::json!({"code":"blocked_cache_stale","severity":"degraded"}));
+    report["checks"][2]["name"] = "db.recoverable_anomalies".into();
+    result.stdout = report.to_string();
+    assert!(mixed_doctor_result_is_expected(&result));
+}
+
 /// Regression for the ts2 report: mixed DB-backed commands in parallel must
 /// serialize cleanly and leave no upstream `sqlite3` page-integrity residue.
 #[test]
@@ -6854,7 +6994,15 @@ fn e2e_parallel_mixed_db_commands_preserve_sqlite_integrity() {
                         "--json".to_string(),
                     ],
                 };
-                results.push(run_br_in_dir(&root, args));
+                let result = run_br_in_dir(&root, args);
+                if idx % 4 == 3 {
+                    assert!(
+                        mixed_doctor_result_is_expected(&result),
+                        "doctor[{idx}]: {result:?}"
+                    );
+                } else {
+                    results.push(result);
+                }
                 thread::sleep(Duration::from_millis(5));
             }
             results
@@ -6870,7 +7018,7 @@ fn e2e_parallel_mixed_db_commands_preserve_sqlite_integrity() {
         ("update", &update_results),
         ("dep add", &dep_results),
         ("create", &create_results),
-        ("read/status/doctor", &read_results),
+        ("read/status", &read_results),
     ] {
         assert_no_integrity_failure_signals(role, results);
         let successes = assert_only_success_or_contention(role, results);
@@ -6890,9 +7038,10 @@ fn e2e_parallel_mixed_db_commands_preserve_sqlite_integrity() {
 
         let doctor = run_br_in_dir(&root, ["doctor", "--json"]);
         assert!(
-            doctor.success,
+            doctor.success && mixed_doctor_result_is_expected(&doctor),
             "post-load doctor round {round} failed: stdout={} stderr={}",
-            doctor.stdout, doctor.stderr
+            doctor.stdout,
+            doctor.stderr
         );
     }
 

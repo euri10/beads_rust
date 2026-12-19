@@ -21,6 +21,7 @@ Executable implementation: `src/health.rs`.
 | `DatabaseMissing` | Recoverable | File stat | Rebuild from JSONL |
 | `DatabaseNotSqlite` | Recoverable | Header check (first 16 bytes) | Rebuild from JSONL |
 | `DatabaseCorrupt` | Recoverable | fsqlite open / integrity_check | Rebuild from JSONL |
+| `SnapshotConflict` | Degraded | Doctor could not verify its private database copy (`db.snapshot`, audit code `snapshot_conflict`) | Retry inspection when writers are idle. Preserve the family if the conflict persists. |
 | `SchemaIncompatible` | Unsafe | Doctor `schema.runtime` checks the actual runtime layout | Inspect the reviewed migration or use a binary supporting the layout; no automatic reconstruction |
 | `DuplicateSchemaRows` | Recoverable | sqlite_master GROUP BY HAVING | Rebuild from JSONL |
 | `DuplicateConfigKeys` | Recoverable | Config table duplicate probe | DELETE+INSERT dedup |

@@ -2094,6 +2094,9 @@ fn append_doctor_check_anomalies(check: &CheckResult, anomalies: &mut Vec<Anomal
                 },
             );
         }
+        "db.snapshot" if matches!(check.status, CheckStatus::Error) => {
+            push_anomaly(anomalies, AnomalyClass::SnapshotConflict);
+        }
         "db.open"
         | "schema.tables"
         | "schema.columns"
@@ -15035,15 +15038,15 @@ fn inspect_doctor_database(
                 ),
                 Some(serde_json::json!({ "opened": false, "blocked_by": "db.namespace_identity" })),
             );
-        } else if let Err(err) = check_read_only_open_observational(db_path, checks) {
-            push_inspection_error(
-                checks,
-                "db.read_only_open_observational",
-                "Failed to probe the read-only open contract",
-                &err,
-            );
         }
-        inspect_existing_doctor_database(db_path, jsonl_path, jsonl_count, mode, checks);
+        inspect_existing_doctor_database(
+            db_path,
+            jsonl_path,
+            jsonl_count,
+            mode,
+            live_database_inspectable,
+            checks,
+        );
     } else {
         push_check(
             checks,
@@ -15063,9 +15066,24 @@ fn inspect_existing_doctor_database(
     jsonl_path: Option<&Path>,
     jsonl_count: JsonlCountState,
     mode: DoctorInspectionMode,
+    probe_open: bool,
     checks: &mut Vec<CheckResult>,
 ) {
     if let Err(err) = config::with_database_family_snapshot(db_path, |snapshot_db_path| {
+        // Both probes require a stable family. In particular sqlite3 opens
+        // with immutable=1 and cannot detect a concurrent checkpoint.
+        if probe_open && let Err(err) = check_read_only_open_observational(snapshot_db_path, checks)
+        {
+            push_inspection_error(
+                checks,
+                "db.read_only_open_observational",
+                "Failed to probe the read-only open contract",
+                &err,
+            );
+        }
+        if mode == DoctorInspectionMode::Full {
+            check_sqlite_cli_integrity(snapshot_db_path, checks);
+        }
         let conn = Connection::open(snapshot_db_path.to_string_lossy().into_owned())?;
         let _ = conn.execute("PRAGMA busy_timeout=30000");
         if let Err(err) = required_schema_checks(&conn, checks) {
@@ -15131,16 +15149,19 @@ fn inspect_existing_doctor_database(
         conn.close()?;
         Ok(())
     }) {
+        // Refusing a changed source does not establish page damage.
+        let name = if matches!(err, BeadsError::SyncConflict { .. }) {
+            "db.snapshot"
+        } else {
+            "db.open"
+        };
         push_check(
             checks,
-            "db.open",
+            name,
             CheckStatus::Error,
             Some(format!("Failed to open DB snapshot for inspection: {err}")),
             Some(serde_json::json!({ "path": db_path.display().to_string() })),
         );
-    }
-    if mode == DoctorInspectionMode::Full {
-        check_sqlite_cli_integrity(db_path, checks);
     }
 }
 
@@ -25979,6 +26000,7 @@ mod tests {
             None,
             JsonlCountState::Missing,
             DoctorInspectionMode::Full,
+            true,
             &mut checks,
         );
 

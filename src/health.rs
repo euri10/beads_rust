@@ -50,6 +50,8 @@ impl fmt::Display for WorkspaceHealth {
 pub enum AnomalyClass {
     DatabaseMissing,
     DatabaseNotSqlite,
+    /// A conflicting database-family capture prevented inspection.
+    SnapshotConflict,
     DatabaseCorrupt {
         detail: String,
     },
@@ -137,6 +139,7 @@ impl AnomalyClass {
         match self {
             Self::DatabaseMissing => "database_missing",
             Self::DatabaseNotSqlite => "database_not_sqlite",
+            Self::SnapshotConflict => "snapshot_conflict",
             Self::DatabaseCorrupt { .. } => "database_corrupt",
             Self::SchemaIncompatible { .. } => "schema_incompatible",
             Self::WalCorrupt => "wal_corrupt",
@@ -184,7 +187,8 @@ impl AnomalyClass {
             | Self::SchemaIncompatible { .. }
             | Self::PreservationUnverified { .. } => WorkspaceHealth::Unsafe,
 
-            Self::SidecarMismatch { .. }
+            Self::SnapshotConflict
+            | Self::SidecarMismatch { .. }
             | Self::DbJsonlCountMismatch { .. }
             | Self::DbJsonlIdSetMismatch { .. }
             | Self::JsonlNewer
@@ -217,6 +221,9 @@ impl fmt::Display for AnomalyClass {
         match self {
             Self::DatabaseMissing => f.write_str("database file missing"),
             Self::DatabaseNotSqlite => f.write_str("database file is not SQLite"),
+            Self::SnapshotConflict => {
+                f.write_str("database snapshot conflict; retry inspection when writers are idle")
+            }
             Self::DatabaseCorrupt { detail } => write!(f, "database corrupt: {detail}"),
             Self::SchemaIncompatible { detail } => write!(f, "schema incompatible: {detail}"),
             Self::WalCorrupt => f.write_str("WAL file corrupt"),
