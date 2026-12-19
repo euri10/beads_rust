@@ -3100,7 +3100,7 @@ same stricter live schema comparison before restoring any database files.
 An earlier uninstalled layout-upgrade plan must be regenerated to obtain the
 new source proof.
 
-Fresh migration sets `PRAGMA user_version` to 20. The new gate audit layout
+Fresh migration sets `PRAGMA user_version` to 21. The new gate audit layout
 and the earlier `close_metadata` addition are incompatible with v0.7.6.
 **An executable-only downgrade is unsafe.** Keep the full recovery bundle. The upgraded binary's
 receipt-bound `undo` restores the original database family only while the
