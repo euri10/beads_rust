@@ -14803,10 +14803,7 @@ pub(crate) fn execute_unblock(
             BeadsError::internal("unblock apply is missing database write authority")
         })?;
         if crate::shutdown::is_requested() {
-            return Err(BeadsError::validation(
-                "unblock",
-                "repair interrupted before application; no issues were changed",
-            ));
+            return Err(BeadsError::ShuttingDown);
         }
         // This strict reopen never reconstructs, migrates, or heals a database.
         storage_ctx.reopen_current_for_auto_import(authority)?;

@@ -558,7 +558,7 @@ and argument-parser failures are not necessarily `StructuredError` responses.
 | 6 | Sync | JSONL parse/prefix/import conflict, conflict markers, path traversal |
 | 7 | Config | Configuration lookup/parse/error |
 | 8 | I/O/serialization | File system, JSON, or YAML error |
-| 130 | Shutdown | `SHUTTING_DOWN` |
+| 130 | Shutdown | `SHUTTING_DOWN` defaults to 130. The CLI uses 128 plus the signal number when it knows which signal requested shutdown. |
 
 ### Structured Error Output
 

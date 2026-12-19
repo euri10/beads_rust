@@ -7377,6 +7377,8 @@ mod dependency_unblock_races {
             let (workspace, id, _, token) = seed();
             let root = &workspace.root;
             let jsonl_before = fs::read(root.join(".beads/issues.jsonl")).unwrap();
+            let history = root.join(".beads/issues.history.jsonl");
+            let history_before = fs::read(&history).unwrap();
             let database_before = database_payload_bytes(root);
             let authority = beads_rust::sync::blocking_write_lock(&root.join(".beads")).unwrap();
             let mut children = QueuedBrChildren(vec![start_repair(root, &id, &token)]);
@@ -7389,22 +7391,42 @@ mod dependency_unblock_races {
                 let pid = Pid::from_raw(i32::try_from(children.0[0].id()).unwrap()).unwrap();
                 kill_process(pid, Signal::KILL).expect("kill owned repair waiter");
             }
-            drop(authority);
+            authority.unlock().unwrap();
             let output = children.finish(Duration::from_secs(10)).remove(0);
             if signal == Signal::TERM {
                 assert_eq!(output.status.code(), Some(143), "{output:?}");
+                assert_eq!(output.status.signal(), None);
+                let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+                assert_eq!(result["error"]["code"], "SHUTTING_DOWN");
+                assert_eq!(result["error"]["context"]["shutdown_requested"], true);
+                assert_eq!(result["error"]["retryable"], true);
             } else {
                 assert_eq!(output.status.signal(), Some(9), "{output:?}");
+                assert_eq!(output.status.code(), None);
+                assert!(output.stdout.is_empty(), "{output:?}");
             }
-            assert_eq!(
-                database_payload_bytes(root),
-                database_before,
-                "interrupted repair wrote DB"
+            assert!(
+                database_payload_bytes(root) == database_before,
+                "{signal:?} wrote DB"
             );
+            assert_eq!(fs::read(&history).unwrap(), history_before);
             assert_eq!(
                 fs::read(root.join(".beads/issues.jsonl")).unwrap(),
                 jsonl_before
             );
+            let beads = root.join(".beads");
+            let database_lock = beads_rust::sync::blocking_database_family_write_lock_with_timeout(
+                &beads,
+                &beads.join("beads.db"),
+                Some(0),
+            )
+            .expect("interrupted waiter must not block database authority");
+            let jsonl_lock = beads_rust::sync::blocking_jsonl_family_write_lock_with_timeout(
+                &beads.join("issues.jsonl"),
+                Some(0),
+            )
+            .expect("interrupted waiter must not block export authority");
+            drop((jsonl_lock, database_lock));
 
             // Reuse the exact original review: cancellation did not change its
             // authority or leave a partially applied status/audit operation.
@@ -7417,6 +7439,13 @@ mod dependency_unblock_races {
             );
             let report: Value = serde_json::from_slice(&output.stdout).unwrap();
             assert_eq!(report["changed"], serde_json::json!([id]));
+            let shown = run_br_in_dir(root, ["show", &id, "--json"]);
+            assert!(shown.success, "{shown:?}");
+            let shown: Value = serde_json::from_str(&shown.stdout).unwrap();
+            assert_eq!(shown[0]["status"], "open");
+            let comments = shown[0]["comments"].as_array().unwrap();
+            assert_eq!(comments.len(), 1);
+            assert_eq!(comments[0]["author"], "repairer");
             let ready = run_br_in_dir(root, ["ready", "--limit", "0", "--json"]);
             assert!(ready.success, "{ready:?}");
             assert!(

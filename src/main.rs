@@ -2620,7 +2620,14 @@ fn should_color_human_errors_for_cli(cli: &Cli) -> bool {
 /// Handle errors with structured output support.
 fn handle_error(err: &BeadsError, json_mode: bool, color_mode: bool) -> ! {
     let structured = StructuredError::from_error(err);
-    let exit_code = structured.code.exit_code();
+    // Keep the structured cancellation reason and the first signal's status.
+    // A concurrent signal must not mask an unrelated command failure.
+    let exit_code = match err {
+        BeadsError::ShuttingDown => {
+            beads_rust::shutdown::exit_code().unwrap_or_else(|| structured.code.exit_code())
+        }
+        _ => structured.code.exit_code(),
+    };
 
     if json_mode {
         // #336: In `--json` mode, route the structured JSON error envelope to

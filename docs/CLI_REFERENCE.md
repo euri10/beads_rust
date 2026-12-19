@@ -2797,6 +2797,11 @@ rerun the preview instead of retrying the old token. Workflow transitions,
 required fields, scoped gates and capacity rules remain enforced. Ownership is
 preserved.
 
+If cooperative shutdown is observed before application, the command returns
+`SHUTTING_DOWN` and leaves the reviewed state unchanged. On Unix, the
+process exits with 128 plus the signal number (143 for SIGTERM). A forced
+kill cannot provide a receipt. Check persisted state before retrying.
+
 The receipt reports exact `changed` and `skipped` IDs. Status transitions,
 comments, audit events, dirty markers and blocked-cache invalidation commit or
 roll back together. JSONL export follows that commit: `export_status: pending`
