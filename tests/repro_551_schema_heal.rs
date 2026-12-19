@@ -115,6 +115,8 @@ fn automatic_migration_keeps_rows_rejected_by_the_jsonl_audit() {
     add_label(&db, true);
     let before = labels(&db);
     assert_eq!(before.len(), 1);
+    let issues = "SELECT id, title FROM issues ORDER BY id";
+    let original_issues = query_copy(&db, issues);
     let jsonl = workspace.root.join(".beads/issues.jsonl");
     let exported = fs::read(&jsonl).unwrap();
 
@@ -128,22 +130,23 @@ fn automatic_migration_keeps_rows_rejected_by_the_jsonl_audit() {
         ],
         "551_automatic",
     );
-    assert!(
-        create.status.success(),
-        "{} {}",
-        create.stdout,
-        create.stderr
-    );
+    // Migration preserves the orphan. The subsequent automatic import
+    // must stop before it can delete that row or run the requested create.
+    assert!(!create.status.success(), "{create:?}");
     assert!(
         create.stderr.contains("migrated it in place"),
         "{}",
         create.stderr
     );
-    assert_eq!(
-        json(&create.stdout)["title"],
-        "Created after raw-row migration"
+    let refusal = json(&create.stdout);
+    assert_eq!(refusal["error"]["code"], "SYNC_CONFLICT");
+    let message = refusal["error"]["message"].as_str().unwrap();
+    assert!(
+        message.contains("Automatic import refused") && message.contains("labels.issue_id: 1"),
+        "{message}"
     );
     assert_current(&db);
+    assert_eq!(query_copy(&db, issues), original_issues);
     assert_eq!(
         labels(&db),
         before,
