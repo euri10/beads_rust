@@ -4452,6 +4452,7 @@ impl OpenStorageResult {
         &mut SqliteStorage,
         RetainedJsonlSourceRef<'_>,
         Option<&crate::sync::JsonlFamilyWriteLock>,
+        &ConfigLayer,
     ) {
         let source = match &self.loaded_jsonl_source {
             RetainedJsonlSource::Uncaptured => RetainedJsonlSourceRef::Uncaptured,
@@ -4464,6 +4465,7 @@ impl OpenStorageResult {
             &mut self.storage,
             source,
             self.jsonl_write_authority.as_deref(),
+            &self.bootstrap_layer,
         )
     }
 
@@ -6113,7 +6115,7 @@ fn resolve_bootstrap_issue_prefix(
     Ok("br".to_string())
 }
 
-fn resolve_bootstrap_issue_prefix_snapshot(
+pub(crate) fn resolve_bootstrap_issue_prefix_snapshot(
     bootstrap_layer: &ConfigLayer,
     beads_dir: &Path,
     source: &crate::sync::JsonlSourceSnapshot,

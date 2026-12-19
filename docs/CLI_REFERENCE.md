@@ -2215,6 +2215,7 @@ staging, reviewing and committing. The atomic index update ends when
 
 **Rebuild semantics:**
 - `--rebuild` is valid only with explicit import mode: `br sync --import-only --rebuild`.
+- A fresh database, including an alternate `--db`, stores the configured issue prefix or infers it from the captured JSONL and then the workspace name. Rebuilding does not copy settings from another database.
 - JSONL is authoritative. After import, entries present only in SQLite are removed; deletion tombstones are preserved when applicable.
 - `--rebuild` is rejected with every non-import mode, including `--flush-only`, `--merge`, `--status`, and `--witness`.
 - Recovery artifacts are preserved under `.beads/.br_recovery/` when br has to move aside a damaged SQLite family before rebuilding.

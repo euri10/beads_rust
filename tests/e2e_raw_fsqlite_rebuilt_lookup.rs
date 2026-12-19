@@ -6,6 +6,8 @@ use common::cli::{BrWorkspace, run_br};
 use fsqlite_error::FrankenError;
 use fsqlite_types::SqliteValue;
 use serde_json::Value;
+use std::collections::BTreeMap;
+use std::fs;
 use std::path::Path;
 
 fn extract_json(run_stdout: &str) -> Value {
@@ -92,6 +94,36 @@ fn create_seed_issue(workspace: &BrWorkspace, title: &str) {
     );
 }
 
+fn original_family(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+    fs::read_dir(dir)
+        .unwrap()
+        .map(Result::unwrap)
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().unwrap();
+            name.starts_with("beads.db")
+                .then(|| (name, fs::read(entry.path()).unwrap()))
+        })
+        .collect()
+}
+
+fn assert_rebuilt_prefix(conn: &Connection) {
+    let rows = conn
+        .query("SELECT key, value FROM config ORDER BY rowid")
+        .unwrap();
+    let scanned: Vec<_> = rows
+        .iter()
+        .filter(|row| row.get(0).and_then(SqliteValue::as_text) == Some("issue_prefix"))
+        .map(|row| row.get(1).and_then(SqliteValue::as_text))
+        .collect();
+    let bound = keyed_text_value(
+        conn,
+        "SELECT value FROM config WHERE key = ?",
+        "issue_prefix",
+    );
+    assert_eq!(bound.as_deref(), scanned.first().copied().flatten());
+    assert_eq!(scanned, [Some("raw")], "rebuild must persist the prefix");
+}
+
 fn assert_fresh_lookup_round_trip(workspace: &BrWorkspace, alt_db: &Path, i: usize) {
     let title = format!("raw lookup loop {i}");
     let create = run_br(
@@ -121,16 +153,8 @@ fn assert_fresh_lookup_round_trip(workspace: &BrWorkspace, alt_db: &Path, i: usi
 
     let conn = Connection::open(alt_db.to_string_lossy().into_owned()).unwrap();
 
-    let issue_prefix = keyed_text_value(
-        &conn,
-        "SELECT value FROM config WHERE key = ?",
-        "issue_prefix",
-    );
-    assert_eq!(
-        issue_prefix.as_deref(),
-        Some("raw"),
-        "raw fsqlite config lookup should keep returning the configured prefix after rebuild on loop {i}"
-    );
+    assert!(fresh_id.starts_with("raw-"), "unexpected id {fresh_id}");
+    assert_rebuilt_prefix(&conn);
 
     let needs_flush_raw = keyed_text_value(
         &conn,
@@ -205,7 +229,10 @@ fn e2e_raw_fsqlite_keyed_lookup_matches_full_scan_after_alt_rebuild() {
     );
     assert!(flush.status.success(), "flush failed: {}", flush.stderr);
 
-    let alt_db = workspace.root.join(".beads").join("beads.raw-rebuilt.db");
+    let dir = workspace.root.join(".beads");
+    let original = original_family(&dir);
+    assert!(original.contains_key("beads.db"));
+    let alt_db = dir.join("beads.raw-rebuilt.db");
     let rebuild = run_br(
         &workspace,
         [
@@ -227,7 +254,9 @@ fn e2e_raw_fsqlite_keyed_lookup_matches_full_scan_after_alt_rebuild() {
         rebuild.stderr
     );
 
+    assert_rebuilt_prefix(&Connection::open(alt_db.to_string_lossy().into_owned()).unwrap());
     for i in 0..LOOP_COUNT {
         assert_fresh_lookup_round_trip(&workspace, &alt_db, i);
     }
+    assert!(original_family(&dir) == original, "original family changed");
 }

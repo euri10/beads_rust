@@ -1320,11 +1320,14 @@ fn dispatch_publishing_sync_subcommand(
         }
         SyncOperation::Import => {
             let import_args = import_args_for_prepared_storage(args, open_result);
+            let (auto_rebuilt, no_db) = (open_result.auto_rebuilt, open_result.no_db);
+            let (storage, retained_source, retained_authority, bootstrap) =
+                open_result.import_context();
             let storage_mode = ImportStorageMode {
-                auto_rebuilt: open_result.auto_rebuilt,
-                no_db: open_result.no_db,
+                auto_rebuilt,
+                no_db,
+                deferred_rebuild: (args.rebuild && !import_args.rebuild).then_some(bootstrap),
             };
-            let (storage, retained_source, retained_authority) = open_result.import_context();
             execute_import(
                 storage,
                 beads_dir,
@@ -3678,9 +3681,10 @@ fn emit_auto_rebuild_import_result(
 }
 
 #[derive(Clone, Copy)]
-struct ImportStorageMode {
+struct ImportStorageMode<'a> {
     auto_rebuilt: bool,
     no_db: bool,
+    deferred_rebuild: Option<&'a config::ConfigLayer>,
 }
 
 fn maybe_refresh_base_snapshot_after_clean_import(
@@ -3717,7 +3721,7 @@ fn execute_import(
     use_json: bool,
     show_progress: bool,
     retention_days: Option<u64>,
-    storage_mode: ImportStorageMode,
+    storage_mode: ImportStorageMode<'_>,
     retained_source: config::RetainedJsonlSourceRef<'_>,
     retained_authority: Option<&crate::sync::JsonlFamilyWriteLock>,
     db_path: &std::path::Path,
@@ -3726,6 +3730,7 @@ fn execute_import(
     let ImportStorageMode {
         auto_rebuilt,
         no_db,
+        deferred_rebuild,
     } = storage_mode;
     info!("Starting JSONL import");
     let jsonl_path = &path_policy.jsonl_path;
@@ -3816,6 +3821,13 @@ fn execute_import(
     }
     let source = published_salvage_source.as_deref().unwrap_or(source);
     let source_content_hash = compute_jsonl_snapshot_content_hash(source)?;
+
+    // Deferred replacement opened a blank family. Seed it just like a normal
+    // rebuild, using the same immutable input as the import below.
+    if let Some(bootstrap) = deferred_rebuild {
+        let prefix = config::resolve_bootstrap_issue_prefix_snapshot(bootstrap, beads_dir, source)?;
+        storage.set_config("issue_prefix", &prefix)?;
+    }
 
     // If the storage was just rebuilt from JSONL during the open sequence
     // (either the DB file did not exist or a recoverable anomaly triggered
