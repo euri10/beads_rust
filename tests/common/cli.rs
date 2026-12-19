@@ -272,9 +272,11 @@ where
     // the caller `env_vars` so a colour-path test can pass `NO_COLOR=""`
     // (the no-color.org convention for "unset") and exercise ANSI output.
     cmd.env("NO_COLOR", "1");
+    // Deduplicate the default only. Tests may supply an empty directory or
+    // a sentinel executable to check which programs the child invokes.
+    cmd.env("PATH", deduplicated_br_path());
     cmd.envs(env_vars);
     cmd.env("RUST_BACKTRACE", "1");
-    cmd.env("PATH", deduplicated_br_path());
 }
 
 fn run_br_full_in_root<I, S, E, K, V>(

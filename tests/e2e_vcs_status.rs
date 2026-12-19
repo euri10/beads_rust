@@ -1001,63 +1001,34 @@ fn e2e_vcs_runtime_audit_times_out_an_effective_git_probe_without_repairing_data
     let head_before = std::fs::read(workspace.root.join(".git/HEAD")).expect("unborn HEAD");
     assert!(!workspace.root.join(".git/index").exists());
 
-    // The shared runner rewrites PATH after caller overrides. Set it last on
-    // the actual command so this test cannot accidentally use ordinary Git.
-    let mut command = Command::new(assert_cmd::cargo::cargo_bin!("br"));
-    for (key, _) in std::env::vars_os() {
-        let name = key.to_string_lossy();
-        if name.starts_with("BD_")
-            || name.starts_with("BEADS_")
-            || matches!(
-                name.as_ref(),
-                "BR_DISABLE_READ_ONLY_FAST_OPEN"
-                    | "BR_OUTPUT_FORMAT"
-                    | "TOON_DEFAULT_FORMAT"
-                    | "TOON_STATS"
-            )
-        {
-            command.env_remove(key);
-        }
-    }
-    command
-        .current_dir(&workspace.root)
-        .args([
+    let output = run_br_with_env(
+        &workspace,
+        [
             "vcs-status",
             "--runtime-files",
             "--timeout-ms",
             "500",
             "--json",
-        ])
-        .env("HOME", &workspace.root)
-        .env("RUST_LOG", "error")
-        .env("NO_COLOR", "1")
-        .env("RUST_BACKTRACE", "1")
-        .env("RUNTIME_AUDIT_PROBE_SENTINEL", &sentinel)
-        .env("PATH", &probe_dir);
-    let started = std::time::Instant::now();
-    let output = command.output().expect("runtime audit with timed-out Git");
-    let duration = started.elapsed();
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    std::fs::write(
-        workspace.log_dir.join("runtime_probe_timeout.log"),
-        format!(
-            "duration: {duration:?}\nstatus: {}\nstdout:\n{stdout}\nstderr:\n{stderr}\n",
-            output.status
-        ),
-    )
-    .expect("timeout diagnostic log");
+        ],
+        [
+            ("RUNTIME_AUDIT_PROBE_SENTINEL", &sentinel),
+            ("PATH", &probe_dir),
+        ],
+        "runtime_probe_timeout",
+    );
     assert!(
         output.status.success(),
-        "bounded timeout is a diagnostic result: {stderr}"
+        "bounded timeout is a diagnostic result: {}",
+        output.stderr
     );
     assert!(sentinel.exists(), "the test did not exercise its Git probe");
+    let duration = output.duration;
     assert!(
         duration < std::time::Duration::from_secs(5),
         "probe did not stop near its budget: {duration:?}"
     );
-    let status: Value =
-        serde_json::from_str(&extract_json_payload(&stdout)).expect("timeout inventory JSON");
+    let status: Value = serde_json::from_str(&extract_json_payload(&output.stdout))
+        .expect("timeout inventory JSON");
     assert_runtime_contract(&status, false);
     assert_eq!(status["reason"], "probe_timed_out", "{status}");
     assert_eq!(runtime_metadata_snapshot(&workspace), metadata_before);
@@ -1408,64 +1379,16 @@ fn e2e_runtime_recovery_directories_are_ignored_by_init_and_repair() {
     .expect("Git sentinel");
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))
         .expect("executable sentinel");
-    // The shared runner deduplicates PATH after caller overrides. Run these
-    // probes directly so the rejecting sentinel is the effective Git binary,
-    // with the same fixture isolation and per-invocation logs as that runner.
     let run_doctor = |args: &[&str], label: &str| {
-        let mut command = Command::new(assert_cmd::cargo::cargo_bin!("br"));
-        for (key, _) in std::env::vars_os() {
-            let name = key.to_string_lossy();
-            if name.starts_with("BD_")
-                || name.starts_with("BEADS_")
-                || matches!(
-                    name.as_ref(),
-                    "BR_DISABLE_READ_ONLY_FAST_OPEN"
-                        | "BR_OUTPUT_FORMAT"
-                        | "TOON_DEFAULT_FORMAT"
-                        | "TOON_STATS"
-                )
-            {
-                command.env_remove(key);
-            }
-        }
-        command
-            .current_dir(&workspace.root)
-            .args(args)
-            .env("BR_HISTORY_MIN_INTERVAL_SECS", "0")
-            .env("HOME", &workspace.root)
-            .env("RUST_LOG", "error")
-            .env("NO_COLOR", "1")
-            .env("RUST_BACKTRACE", "1")
-            .env("DOCTOR_TEST_GIT_SENTINEL", &sentinel)
-            .env("PATH", &sentinel_dir);
-        let start = std::time::Instant::now();
-        let output = command.output().expect("run doctor with Git sentinel");
-        let duration = start.elapsed();
-        let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-        let log_path = workspace.log_dir.join(format!("{label}.log"));
-        std::fs::write(
-            &log_path,
-            format!(
-                "label: {label}\nduration: {duration:?}\nstatus: {}\nargs: {args:?}\n\nstdout:\n{stdout}\n\nstderr:\n{stderr}\n",
-                output.status
-            ),
+        run_br_with_env(
+            &workspace,
+            args,
+            [
+                ("DOCTOR_TEST_GIT_SENTINEL", &sentinel),
+                ("PATH", &sentinel_dir),
+            ],
+            label,
         )
-        .expect("write doctor invocation log");
-        eprintln!(
-            "{}",
-            serde_json::json!({"kind": "cli_harness", "workspace": workspace.root,
-                "label": label, "binary": assert_cmd::cargo::cargo_bin!("br"),
-                "args": args, "exit": output.status.code(),
-                "duration_ms": duration.as_millis(), "stdout": stdout, "stderr": stderr})
-        );
-        common::cli::BrRun {
-            stdout,
-            stderr,
-            status: output.status,
-            duration,
-            log_path,
-        }
     };
     let index_before = std::fs::read(workspace.root.join(".git/index")).expect("Git index");
     let diagnosed = run_doctor(&["doctor", "--no-db", "--json"], "runtime_ignore_before");
@@ -2246,24 +2169,23 @@ fn e2e_vcs_status_reports_non_repo_and_missing_git_without_failing() {
 
     let empty_path = workspace.root.join("empty-path");
     std::fs::create_dir(&empty_path).expect("empty PATH directory");
-    let missing = run_br_with_env(
-        &workspace,
-        ["vcs-status", "--json"],
-        [("PATH", empty_path.as_os_str())],
-        "git_missing",
-    );
-    assert!(
-        missing.status.success(),
-        "missing Git is a diagnostic result, not an execution failure: {}",
-        missing.stderr
-    );
-    let missing: Value =
-        serde_json::from_str(&extract_json_payload(&missing.stdout)).expect("missing-Git JSON");
-    assert_common_contract(&missing, false);
-    // This workspace was never `git init`ed, so the filesystem marker probe
-    // classifies it as not-a-repository before the (absent) git binary is
-    // ever needed — the more truthful diagnosis of the two (#409).
-    assert_eq!(missing["reason"], "not_git_repository", "{missing}");
+    let assert_missing_git = |label| {
+        let missing = run_br_with_env(
+            &workspace,
+            ["vcs-status", "--json"],
+            [("PATH", empty_path.as_os_str())],
+            label,
+        );
+        assert!(missing.status.success(), "{label}: {}", missing.stderr);
+        let missing: Value =
+            serde_json::from_str(&extract_json_payload(&missing.stdout)).expect("missing-Git JSON");
+        assert_common_contract(&missing, false);
+        assert_eq!(missing["reason"], "git_unavailable", "{label}: {missing}");
+    };
+    // A missing executable prevents repository discovery in either location.
+    assert_missing_git("git_missing_outside_repo");
+    git_ok(&workspace.root, &["init", "--initial-branch=main"]);
+    assert_missing_git("git_missing_inside_repo");
 }
 
 #[test]
