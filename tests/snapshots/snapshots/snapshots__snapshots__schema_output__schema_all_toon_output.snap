@@ -1507,7 +1507,7 @@ schemas:
         description: Source system for imported issues.
         type[2]: string,"null"
       source_repo:
-        description: "Source repository for multi-repo support — basename of the\ncanonicalized parent of `.beads/`. Stable across clones of the\nsame repo on different machines (different absolute paths\nproduce the same basename). See [`canonical_source_repo`] in\n`cli::commands::create`."
+        description: "Source repository for multi-repo support — basename of the\ncanonicalized parent of `.beads/`. Stable across clones of the\nsame repo on different machines (different absolute paths\nproduce the same basename). See `canonical_source_repo` in\n`cli::commands::create`."
         type[2]: string,"null"
       source_repo_path:
         description: "Absolute canonical path of the source repository. Distinct from\n`source_repo`: this field uniquely identifies the workspace on\nthe machine that produced the issue, which is what multi-repo\nfleet automation needs to route beads back to the right\ndirectory (see beads_rust#289). Two clones of the same repo\nunder `~/Developer/foo` vs `~/Developer/scratch/foo` collide on\n`source_repo` but disagree here. Optional — older databases and\nhand-edited JSONL records without this field are valid.\n\nMachine-local (beads_rust#528): it lives in the database and in\ncommand JSON output, but the JSONL export never carries it, so the\ncommitted file does not leak local paths or churn between machines.\nA legacy JSONL row that still carries a value imports it into a new\nrow or a row without a path, but never replaces this machine's own\nvalue. Because it is not part of the synced payload, `sync_equals`\nignores it."
@@ -1586,7 +1586,7 @@ schemas:
             description: Creator.
             type[2]: string,"null"
           metadata:
-            description: "Optional metadata (JSON).\n\nA degenerate empty (or whitespace-only) string is coerced to `None` on\ndeserialization to tolerate legacy JSONL that wrote `\"metadata\":\"\"`\ninstead of omitting the field. See [`deserialize_optional_metadata`]."
+            description: "Optional metadata (JSON).\n\nA degenerate empty (or whitespace-only) string is coerced to `None` on\ndeserialization to tolerate legacy JSONL that wrote `\"metadata\":\"\"`\ninstead of omitting the field. See `deserialize_optional_metadata`."
             type[2]: string,"null"
           thread_id:
             description: Thread ID for conversation linking.
@@ -1750,7 +1750,7 @@ schemas:
         description: Source system for imported issues.
         type[2]: string,"null"
       source_repo:
-        description: "Source repository for multi-repo support — basename of the\ncanonicalized parent of `.beads/`. Stable across clones of the\nsame repo on different machines (different absolute paths\nproduce the same basename). See [`canonical_source_repo`] in\n`cli::commands::create`."
+        description: "Source repository for multi-repo support — basename of the\ncanonicalized parent of `.beads/`. Stable across clones of the\nsame repo on different machines (different absolute paths\nproduce the same basename). See `canonical_source_repo` in\n`cli::commands::create`."
         type[2]: string,"null"
       source_repo_path:
         description: "Absolute canonical path of the source repository. Distinct from\n`source_repo`: this field uniquely identifies the workspace on\nthe machine that produced the issue, which is what multi-repo\nfleet automation needs to route beads back to the right\ndirectory (see beads_rust#289). Two clones of the same repo\nunder `~/Developer/foo` vs `~/Developer/scratch/foo` collide on\n`source_repo` but disagree here. Optional — older databases and\nhand-edited JSONL records without this field are valid.\n\nMachine-local (beads_rust#528): it lives in the database and in\ncommand JSON output, but the JSONL export never carries it, so the\ncommitted file does not leak local paths or churn between machines.\nA legacy JSONL row that still carries a value imports it into a new\nrow or a row without a path, but never replaces this machine's own\nvalue. Because it is not part of the synced payload, `sync_equals`\nignores it."
@@ -1853,7 +1853,7 @@ schemas:
             description: Creator.
             type[2]: string,"null"
           metadata:
-            description: "Optional metadata (JSON).\n\nA degenerate empty (or whitespace-only) string is coerced to `None` on\ndeserialization to tolerate legacy JSONL that wrote `\"metadata\":\"\"`\ninstead of omitting the field. See [`deserialize_optional_metadata`]."
+            description: "Optional metadata (JSON).\n\nA degenerate empty (or whitespace-only) string is coerced to `None` on\ndeserialization to tolerate legacy JSONL that wrote `\"metadata\":\"\"`\ninstead of omitting the field. See `deserialize_optional_metadata`."
             type[2]: string,"null"
           thread_id:
             description: Thread ID for conversation linking.
@@ -2107,7 +2107,7 @@ schemas:
         description: Source system for imported issues.
         type[2]: string,"null"
       source_repo:
-        description: "Source repository for multi-repo support — basename of the\ncanonicalized parent of `.beads/`. Stable across clones of the\nsame repo on different machines (different absolute paths\nproduce the same basename). See [`canonical_source_repo`] in\n`cli::commands::create`."
+        description: "Source repository for multi-repo support — basename of the\ncanonicalized parent of `.beads/`. Stable across clones of the\nsame repo on different machines (different absolute paths\nproduce the same basename). See `canonical_source_repo` in\n`cli::commands::create`."
         type[2]: string,"null"
       source_repo_path:
         description: "Absolute canonical path of the source repository. Distinct from\n`source_repo`: this field uniquely identifies the workspace on\nthe machine that produced the issue, which is what multi-repo\nfleet automation needs to route beads back to the right\ndirectory (see beads_rust#289). Two clones of the same repo\nunder `~/Developer/foo` vs `~/Developer/scratch/foo` collide on\n`source_repo` but disagree here. Optional — older databases and\nhand-edited JSONL records without this field are valid.\n\nMachine-local (beads_rust#528): it lives in the database and in\ncommand JSON output, but the JSONL export never carries it, so the\ncommitted file does not leak local paths or churn between machines.\nA legacy JSONL row that still carries a value imports it into a new\nrow or a row without a path, but never replaces this machine's own\nvalue. Because it is not part of the synced payload, `sync_equals`\nignores it."
@@ -2194,7 +2194,7 @@ schemas:
             description: Creator.
             type[2]: string,"null"
           metadata:
-            description: "Optional metadata (JSON).\n\nA degenerate empty (or whitespace-only) string is coerced to `None` on\ndeserialization to tolerate legacy JSONL that wrote `\"metadata\":\"\"`\ninstead of omitting the field. See [`deserialize_optional_metadata`]."
+            description: "Optional metadata (JSON).\n\nA degenerate empty (or whitespace-only) string is coerced to `None` on\ndeserialization to tolerate legacy JSONL that wrote `\"metadata\":\"\"`\ninstead of omitting the field. See `deserialize_optional_metadata`."
             type[2]: string,"null"
           thread_id:
             description: Thread ID for conversation linking.

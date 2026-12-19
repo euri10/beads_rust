@@ -634,6 +634,17 @@
             "export_hash_payload_sha256": {
               "type": "string"
             },
+            "row_receipts": {
+              "description": "Complete raw-row receipts, when the database has the indexed receipt\ntable. Older pending merge intents predate that table and must keep\ntheir canonical serialized form for recovery.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/AdditiveTableWitness"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "events": {
               "type": "integer",
               "format": "uint",
@@ -1250,6 +1261,94 @@
               "type": "string"
             }
           ]
+        }
+      }
+    },
+    "Comment": {
+      "$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "Comment",
+      "description": "A comment on an issue.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "description": "Database-local rowid. It is exported to JSONL for reference only:\nevery clone mints its own sequence, so two clones' comments routinely\nshare an id and import reassigns the local rowid when that happens.\nSync compares portable revision identities, never this rowid.",
+          "type": "integer",
+          "format": "int64"
+        },
+        "issue_id": {
+          "type": "string"
+        },
+        "author": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        },
+        "created_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "revision": {
+          "description": "Portable identity and content-free revision ancestry. Absent in legacy\nrecords; enrolled deterministically before mutation or reconciliation.",
+          "anyOf": [
+            {
+              "$ref": "#/$defs/CommentRevision"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": ["id", "issue_id", "author", "text", "created_at"],
+      "$defs": {
+        "CommentRevision": {
+          "description": "Current revision metadata. Ancestors are opaque digests, never old text.\nThey distinguish sequential edits from divergent edits even when one branch\nhas made more edits or has a clock ahead of another machine.",
+          "type": "object",
+          "properties": {
+            "identity": {
+              "type": "string"
+            },
+            "generation": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "head": {
+              "type": "string"
+            },
+            "ancestors": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "state": {
+              "$ref": "#/$defs/CommentState"
+            },
+            "updated_at": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "updated_by": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "identity",
+            "generation",
+            "head",
+            "ancestors",
+            "state",
+            "updated_at",
+            "updated_by"
+          ]
+        },
+        "CommentState": {
+          "description": "Removal is monotone: deletion dominates redaction, and either suppresses\nevery ordinary edit independently of clocks.",
+          "type": "string",
+          "enum": ["active", "redacted", "deleted"]
         }
       }
     },
@@ -2771,6 +2870,22 @@
           "description": "Session ID that closed this issue.",
           "type": ["string", "null"]
         },
+        "closed_by": {
+          "description": "Actor that performed the current close (GitHub #584). Missing means\nunknown, including historical closes predating durable attribution.\nBacked by `close_metadata` and shared in JSONL, never inferred from the\ncreator, assignee, importing actor, or unrelated local event history.",
+          "type": ["string", "null"]
+        },
+        "closed_by_agent_name": {
+          "description": "Self-reported agent name captured when the issue was closed.",
+          "type": ["string", "null"]
+        },
+        "closed_by_harness": {
+          "description": "Self-reported harness captured when the issue was closed.",
+          "type": ["string", "null"]
+        },
+        "closed_by_model": {
+          "description": "Self-reported model captured when the issue was closed.",
+          "type": ["string", "null"]
+        },
         "bypassed_policy": {
           "description": "Close-policy bypass audit trail (GitHub #474). Serialized into the\nJSONL export only when the close bypassed policy so a bypassed close\nis reviewable off-machine; absent means \"not bypassed\" (pre-change\nexports stay valid). Backed by the DB-only `close_metadata` table;\nexcluded from `content_hash` and from `sync_equals`.",
           "type": ["boolean", "null"]
@@ -2805,7 +2920,7 @@
           "type": ["string", "null"]
         },
         "source_repo": {
-          "description": "Source repository for multi-repo support — basename of the\ncanonicalized parent of `.beads/`. Stable across clones of the\nsame repo on different machines (different absolute paths\nproduce the same basename). See [`canonical_source_repo`] in\n`cli::commands::create`.",
+          "description": "Source repository for multi-repo support — basename of the\ncanonicalized parent of `.beads/`. Stable across clones of the\nsame repo on different machines (different absolute paths\nproduce the same basename). See `canonical_source_repo` in\n`cli::commands::create`.",
           "type": ["string", "null"]
         },
         "source_repo_path": {
@@ -2951,7 +3066,7 @@
               "type": ["string", "null"]
             },
             "metadata": {
-              "description": "Optional metadata (JSON).\n\nA degenerate empty (or whitespace-only) string is coerced to `None` on\ndeserialization to tolerate legacy JSONL that wrote `\"metadata\":\"\"`\ninstead of omitting the field. See [`deserialize_optional_metadata`].",
+              "description": "Optional metadata (JSON).\n\nA degenerate empty (or whitespace-only) string is coerced to `None` on\ndeserialization to tolerate legacy JSONL that wrote `\"metadata\":\"\"`\ninstead of omitting the field. See `deserialize_optional_metadata`.",
               "type": ["string", "null"]
             },
             "thread_id": {
@@ -2990,7 +3105,7 @@
           "type": "object",
           "properties": {
             "id": {
-              "description": "Database-local rowid. It is exported to JSONL for reference only:\nevery clone mints its own sequence, so two clones' comments routinely\nshare an id and import reassigns the local rowid when that happens.\nSync compares comments by [`Comment::sync_key`], never by `id`.",
+              "description": "Database-local rowid. It is exported to JSONL for reference only:\nevery clone mints its own sequence, so two clones' comments routinely\nshare an id and import reassigns the local rowid when that happens.\nSync compares portable revision identities, never this rowid.",
               "type": "integer",
               "format": "int64"
             },
@@ -3006,9 +3121,68 @@
             "created_at": {
               "type": "string",
               "format": "date-time"
+            },
+            "revision": {
+              "description": "Portable identity and content-free revision ancestry. Absent in legacy\nrecords; enrolled deterministically before mutation or reconciliation.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/CommentRevision"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             }
           },
           "required": ["id", "issue_id", "author", "text", "created_at"]
+        },
+        "CommentRevision": {
+          "description": "Current revision metadata. Ancestors are opaque digests, never old text.\nThey distinguish sequential edits from divergent edits even when one branch\nhas made more edits or has a clock ahead of another machine.",
+          "type": "object",
+          "properties": {
+            "identity": {
+              "type": "string"
+            },
+            "generation": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "head": {
+              "type": "string"
+            },
+            "ancestors": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "state": {
+              "$ref": "#/$defs/CommentState"
+            },
+            "updated_at": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "updated_by": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "identity",
+            "generation",
+            "head",
+            "ancestors",
+            "state",
+            "updated_at",
+            "updated_by"
+          ]
+        },
+        "CommentState": {
+          "description": "Removal is monotone: deletion dominates redaction, and either suppresses\nevery ordinary edit independently of clocks.",
+          "type": "string",
+          "enum": ["active", "redacted", "deleted"]
         }
       }
     },
@@ -3101,6 +3275,22 @@
           "description": "Session ID that closed this issue.",
           "type": ["string", "null"]
         },
+        "closed_by": {
+          "description": "Actor that performed the current close (GitHub #584). Missing means\nunknown, including historical closes predating durable attribution.\nBacked by `close_metadata` and shared in JSONL, never inferred from the\ncreator, assignee, importing actor, or unrelated local event history.",
+          "type": ["string", "null"]
+        },
+        "closed_by_agent_name": {
+          "description": "Self-reported agent name captured when the issue was closed.",
+          "type": ["string", "null"]
+        },
+        "closed_by_harness": {
+          "description": "Self-reported harness captured when the issue was closed.",
+          "type": ["string", "null"]
+        },
+        "closed_by_model": {
+          "description": "Self-reported model captured when the issue was closed.",
+          "type": ["string", "null"]
+        },
         "bypassed_policy": {
           "description": "Close-policy bypass audit trail (GitHub #474). Serialized into the\nJSONL export only when the close bypassed policy so a bypassed close\nis reviewable off-machine; absent means \"not bypassed\" (pre-change\nexports stay valid). Backed by the DB-only `close_metadata` table;\nexcluded from `content_hash` and from `sync_equals`.",
           "type": ["boolean", "null"]
@@ -3135,7 +3325,7 @@
           "type": ["string", "null"]
         },
         "source_repo": {
-          "description": "Source repository for multi-repo support — basename of the\ncanonicalized parent of `.beads/`. Stable across clones of the\nsame repo on different machines (different absolute paths\nproduce the same basename). See [`canonical_source_repo`] in\n`cli::commands::create`.",
+          "description": "Source repository for multi-repo support — basename of the\ncanonicalized parent of `.beads/`. Stable across clones of the\nsame repo on different machines (different absolute paths\nproduce the same basename). See `canonical_source_repo` in\n`cli::commands::create`.",
           "type": ["string", "null"]
         },
         "source_repo_path": {
@@ -3321,7 +3511,7 @@
               "type": ["string", "null"]
             },
             "metadata": {
-              "description": "Optional metadata (JSON).\n\nA degenerate empty (or whitespace-only) string is coerced to `None` on\ndeserialization to tolerate legacy JSONL that wrote `\"metadata\":\"\"`\ninstead of omitting the field. See [`deserialize_optional_metadata`].",
+              "description": "Optional metadata (JSON).\n\nA degenerate empty (or whitespace-only) string is coerced to `None` on\ndeserialization to tolerate legacy JSONL that wrote `\"metadata\":\"\"`\ninstead of omitting the field. See `deserialize_optional_metadata`.",
               "type": ["string", "null"]
             },
             "thread_id": {
@@ -3360,7 +3550,7 @@
           "type": "object",
           "properties": {
             "id": {
-              "description": "Database-local rowid. It is exported to JSONL for reference only:\nevery clone mints its own sequence, so two clones' comments routinely\nshare an id and import reassigns the local rowid when that happens.\nSync compares comments by [`Comment::sync_key`], never by `id`.",
+              "description": "Database-local rowid. It is exported to JSONL for reference only:\nevery clone mints its own sequence, so two clones' comments routinely\nshare an id and import reassigns the local rowid when that happens.\nSync compares portable revision identities, never this rowid.",
               "type": "integer",
               "format": "int64"
             },
@@ -3376,9 +3566,68 @@
             "created_at": {
               "type": "string",
               "format": "date-time"
+            },
+            "revision": {
+              "description": "Portable identity and content-free revision ancestry. Absent in legacy\nrecords; enrolled deterministically before mutation or reconciliation.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/CommentRevision"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             }
           },
           "required": ["id", "issue_id", "author", "text", "created_at"]
+        },
+        "CommentRevision": {
+          "description": "Current revision metadata. Ancestors are opaque digests, never old text.\nThey distinguish sequential edits from divergent edits even when one branch\nhas made more edits or has a clock ahead of another machine.",
+          "type": "object",
+          "properties": {
+            "identity": {
+              "type": "string"
+            },
+            "generation": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "head": {
+              "type": "string"
+            },
+            "ancestors": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "state": {
+              "$ref": "#/$defs/CommentState"
+            },
+            "updated_at": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "updated_by": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "identity",
+            "generation",
+            "head",
+            "ancestors",
+            "state",
+            "updated_at",
+            "updated_by"
+          ]
+        },
+        "CommentState": {
+          "description": "Removal is monotone: deletion dominates redaction, and either suppresses\nevery ordinary edit independently of clocks.",
+          "type": "string",
+          "enum": ["active", "redacted", "deleted"]
         },
         "IssueWithDependencyMetadata": {
           "type": "object",
@@ -3608,6 +3857,22 @@
           "description": "Session ID that closed this issue.",
           "type": ["string", "null"]
         },
+        "closed_by": {
+          "description": "Actor that performed the current close (GitHub #584). Missing means\nunknown, including historical closes predating durable attribution.\nBacked by `close_metadata` and shared in JSONL, never inferred from the\ncreator, assignee, importing actor, or unrelated local event history.",
+          "type": ["string", "null"]
+        },
+        "closed_by_agent_name": {
+          "description": "Self-reported agent name captured when the issue was closed.",
+          "type": ["string", "null"]
+        },
+        "closed_by_harness": {
+          "description": "Self-reported harness captured when the issue was closed.",
+          "type": ["string", "null"]
+        },
+        "closed_by_model": {
+          "description": "Self-reported model captured when the issue was closed.",
+          "type": ["string", "null"]
+        },
         "bypassed_policy": {
           "description": "Close-policy bypass audit trail (GitHub #474). Serialized into the\nJSONL export only when the close bypassed policy so a bypassed close\nis reviewable off-machine; absent means \"not bypassed\" (pre-change\nexports stay valid). Backed by the DB-only `close_metadata` table;\nexcluded from `content_hash` and from `sync_equals`.",
           "type": ["boolean", "null"]
@@ -3642,7 +3907,7 @@
           "type": ["string", "null"]
         },
         "source_repo": {
-          "description": "Source repository for multi-repo support — basename of the\ncanonicalized parent of `.beads/`. Stable across clones of the\nsame repo on different machines (different absolute paths\nproduce the same basename). See [`canonical_source_repo`] in\n`cli::commands::create`.",
+          "description": "Source repository for multi-repo support — basename of the\ncanonicalized parent of `.beads/`. Stable across clones of the\nsame repo on different machines (different absolute paths\nproduce the same basename). See `canonical_source_repo` in\n`cli::commands::create`.",
           "type": ["string", "null"]
         },
         "source_repo_path": {
@@ -3800,7 +4065,7 @@
               "type": ["string", "null"]
             },
             "metadata": {
-              "description": "Optional metadata (JSON).\n\nA degenerate empty (or whitespace-only) string is coerced to `None` on\ndeserialization to tolerate legacy JSONL that wrote `\"metadata\":\"\"`\ninstead of omitting the field. See [`deserialize_optional_metadata`].",
+              "description": "Optional metadata (JSON).\n\nA degenerate empty (or whitespace-only) string is coerced to `None` on\ndeserialization to tolerate legacy JSONL that wrote `\"metadata\":\"\"`\ninstead of omitting the field. See `deserialize_optional_metadata`.",
               "type": ["string", "null"]
             },
             "thread_id": {
@@ -3839,7 +4104,7 @@
           "type": "object",
           "properties": {
             "id": {
-              "description": "Database-local rowid. It is exported to JSONL for reference only:\nevery clone mints its own sequence, so two clones' comments routinely\nshare an id and import reassigns the local rowid when that happens.\nSync compares comments by [`Comment::sync_key`], never by `id`.",
+              "description": "Database-local rowid. It is exported to JSONL for reference only:\nevery clone mints its own sequence, so two clones' comments routinely\nshare an id and import reassigns the local rowid when that happens.\nSync compares portable revision identities, never this rowid.",
               "type": "integer",
               "format": "int64"
             },
@@ -3855,9 +4120,68 @@
             "created_at": {
               "type": "string",
               "format": "date-time"
+            },
+            "revision": {
+              "description": "Portable identity and content-free revision ancestry. Absent in legacy\nrecords; enrolled deterministically before mutation or reconciliation.",
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/CommentRevision"
+                },
+                {
+                  "type": "null"
+                }
+              ]
             }
           },
           "required": ["id", "issue_id", "author", "text", "created_at"]
+        },
+        "CommentRevision": {
+          "description": "Current revision metadata. Ancestors are opaque digests, never old text.\nThey distinguish sequential edits from divergent edits even when one branch\nhas made more edits or has a clock ahead of another machine.",
+          "type": "object",
+          "properties": {
+            "identity": {
+              "type": "string"
+            },
+            "generation": {
+              "type": "integer",
+              "format": "uint64",
+              "minimum": 0
+            },
+            "head": {
+              "type": "string"
+            },
+            "ancestors": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "state": {
+              "$ref": "#/$defs/CommentState"
+            },
+            "updated_at": {
+              "type": "string",
+              "format": "date-time"
+            },
+            "updated_by": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "identity",
+            "generation",
+            "head",
+            "ancestors",
+            "state",
+            "updated_at",
+            "updated_by"
+          ]
+        },
+        "CommentState": {
+          "description": "Removal is monotone: deletion dominates redaction, and either suppresses\nevery ordinary edit independently of clocks.",
+          "type": "string",
+          "enum": ["active", "redacted", "deleted"]
         }
       }
     },
@@ -4681,6 +5005,12 @@
               "format": "uint",
               "minimum": 0
             },
+            "skipped_workflow": {
+              "description": "Newer rows skipped because the workflow policy cannot reach their\nstatus from the DB status (GitHub #540). Omitted when zero.",
+              "type": "integer",
+              "format": "uint",
+              "minimum": 0
+            },
             "deleted": {
               "description": "Always 0: additive reconciliation cannot delete.",
               "type": "integer",
@@ -4724,6 +5054,13 @@
             },
             "db_only_ids": {
               "description": "First exportable DB-only ids (sorted).",
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "workflow_kept_ids": {
+              "description": "First ids (sorted) whose DB status the workflow policy kept.\nOmitted when empty.",
               "type": "array",
               "items": {
                 "type": "string"
@@ -5154,12 +5491,41 @@
       "error_envelope_on_stderr": false,
       "notes": "Machine-readable command, feature, safety, exit-code, and env-var inventory."
     },
+    "comments add": {
+      "shape": "object",
+      "jq_filter": ".",
+      "item_schema": "Comment",
+      "error_envelope_on_stderr": false,
+      "notes": "Current comment with portable revision metadata. Redacted and deleted text is empty; original authorship is retained."
+    },
+    "comments delete": {
+      "shape": "object",
+      "jq_filter": ".",
+      "item_schema": "Comment",
+      "error_envelope_on_stderr": false,
+      "notes": "Current comment with portable revision metadata. Redacted and deleted text is empty; original authorship is retained."
+    },
+    "comments edit": {
+      "shape": "object",
+      "jq_filter": ".",
+      "item_schema": "Comment",
+      "error_envelope_on_stderr": false,
+      "notes": "Current comment with portable revision metadata. Redacted and deleted text is empty; original authorship is retained."
+    },
     "comments list": {
       "shape": "array",
       "jq_filter": ".[]",
       "items_at": ".",
+      "item_schema": "Comment",
       "error_envelope_on_stderr": false,
-      "notes": "Empty array if no comments. ErrorEnvelope on stdout if the issue id cannot be resolved."
+      "notes": "Empty array if no visible comments. Deleted markers require --include-deleted. ErrorEnvelope on stdout if the issue id cannot be resolved."
+    },
+    "comments redact": {
+      "shape": "object",
+      "jq_filter": ".",
+      "item_schema": "Comment",
+      "error_envelope_on_stderr": false,
+      "notes": "Current comment with portable revision metadata. Redacted and deleted text is empty; original authorship is retained."
     },
     "coordination reclaim": {
       "shape": "array|object",
