@@ -683,6 +683,9 @@ fn require_completed_migration_run(
         return Ok(());
     }
     let has = |name| present.iter().any(|(observed, _)| *observed == name);
+    if present.len() == 1 && has("applied.json") {
+        return validate_historical_apply(run_dir);
+    }
     let marker: CommitReadyMigrationReceipt = read_json(&run_dir.join("commit-ready.json"))?;
     validate_commit_ready_marker(&marker, run_dir)?;
     if !migration_receipt_matches_route(&marker.database_path, requested)? {
@@ -769,6 +772,50 @@ fn require_completed_migration_run(
          `br doctor migrate-schema apply --plan-token {}`",
         marker.run_id, marker.plan_token,
     )))
+}
+
+// Before commit-ready, the v1 writer migrated schemas 13–16 to 17 or
+// maintained 17 in place. Only startup may accept that terminal pair. It
+// cannot authorize a replacement, resume or undo.
+fn validate_historical_apply(run_dir: &Path) -> Result<()> {
+    let applied: AppliedMigrationReceipt = read_json(&run_dir.join("applied.json"))?;
+    let run_id = run_dir
+        .file_name()
+        .and_then(|value| value.to_str())
+        .ok_or_else(|| BeadsError::internal("schema migration run directory has no UTF-8 name"))?;
+    validate_prepared_applied_pair(&applied, run_id, run_dir)?;
+    let forecast = &applied.forecast;
+    if !matches!(forecast.from_version, 13..=17)
+        || forecast.to_version != 17
+        || !forecast.post_migration_maintenance
+        || forecast.gate_reporter_columns_added
+        || forecast.comment_revisions_added
+        || forecast.prerequisites_column_added
+        || forecast.dependency_type_key_added
+        || forecast.legacy_v15_conversion.is_some()
+        || forecast.legacy_v4_conversion.is_some()
+        || forecast.content_hash_refresh_profile.is_some()
+        || forecast.schema19_runtime_upgrade.is_some()
+        || forecast.schema19_preservation.is_some()
+        || forecast.application_id.is_some()
+        || !applied.attested
+        || applied.logical_before.user_version != forecast.from_version
+        || !logical_hashes_valid(&applied.logical_before)
+        || !component_for_suffix(&applied.raw_before, "")?.present
+        || !applied
+            .raw_after
+            .as_ref()
+            .is_some_and(|raw| component_for_suffix(raw, "").is_ok_and(|main| main.present))
+        || !applied.logical_after.as_ref().is_some_and(|after| {
+            logical_hashes_valid(after)
+                && migration_effects_match(forecast, &applied.effects, after)
+        })
+    {
+        return Err(BeadsError::internal(
+            "missing commit-ready.json without a verified historical schema-17 completion",
+        ));
+    }
+    Ok(())
 }
 
 /// Execute `br doctor migrate-schema ...`.
@@ -2890,12 +2937,7 @@ fn recovery_pruning_receipts_agree(
     };
     if !recovery_pruning_raw_is_valid(after)
         || !integrity_check_is_clean(&logical.integrity_check)
-        || !recovery_pruning_hash_is_valid(&logical.schema_sha256)
-        || !recovery_pruning_hash_is_valid(&logical.contents_sha256)
-        || logical
-            .tables
-            .iter()
-            .any(|table| !recovery_pruning_hash_is_valid(&table.rows_sha256))
+        || !logical_hashes_valid(logical)
         || require_recovery_payload_unchanged(&prepared.raw_before, after).is_err()
         || !prepared
             .raw_before
@@ -2912,6 +2954,15 @@ fn recovery_pruning_receipts_agree(
             && component_for_suffix(&prepared.raw_before, "-shm").is_ok_and(|shm| shm.present)
             && component_for_suffix(&prepared.raw_before, "-journal")
                 .is_ok_and(|journal| !journal.present))
+}
+
+fn logical_hashes_valid(logical: &LogicalDatabaseWitness) -> bool {
+    recovery_pruning_hash_is_valid(&logical.schema_sha256)
+        && recovery_pruning_hash_is_valid(&logical.contents_sha256)
+        && logical
+            .tables
+            .iter()
+            .all(|table| recovery_pruning_hash_is_valid(&table.rows_sha256))
 }
 
 fn recovery_pruning_hash_is_valid(value: &str) -> bool {
@@ -3977,26 +4028,8 @@ fn validate_commit_ready_marker(
         &marker.logical_before,
         &marker.forecast,
     )?;
-    // The effects receipt records whether maintenance completed, while the
-    // forecast records whether that maintenance was required.
-    let maintenance_completion_disagrees_with_forecast =
-        marker.effects.post_migration_maintenance_completed
-            != marker.forecast.post_migration_maintenance;
     if !constant_time_text_eq(&recomputed_token, &marker.plan_token)
-        || marker.effects.from_version != marker.forecast.from_version
-        || marker.effects.to_version != marker.forecast.to_version
-        || marker.effects.content_hash_rows_rebuilt != marker.forecast.content_hash_rows_rebuilt
-        || marker.effects.gate_result_history_created != marker.forecast.gate_result_history_created
-        || marker.effects.gate_reporter_columns_added != marker.forecast.gate_reporter_columns_added
-        || marker.effects.comment_revisions_added != marker.forecast.comment_revisions_added
-        || marker.effects.prerequisites_column_added != marker.forecast.prerequisites_column_added
-        || marker.effects.dependency_type_key_added != marker.forecast.dependency_type_key_added
-        || marker.effects.legacy_v15_tables_converted
-            != marker.forecast.legacy_v15_conversion.is_some()
-        || marker.effects.schema19_runtime_upgrade != marker.forecast.schema19_runtime_upgrade
-        || maintenance_completion_disagrees_with_forecast
-        || marker.logical_after.user_version != marker.forecast.to_version
-        || !integrity_check_is_clean(&marker.logical_after.integrity_check)
+        || !migration_effects_match(&marker.forecast, &marker.effects, &marker.logical_after)
     {
         return Err(BeadsError::internal(format!(
             "schema-migration commit-ready marker in {} has inconsistent effects or witnesses",
@@ -4004,6 +4037,26 @@ fn validate_commit_ready_marker(
         )));
     }
     Ok(())
+}
+
+fn migration_effects_match(
+    forecast: &MigrationForecast,
+    effects: &ReviewedSchemaMigrationEffectsReceipt,
+    after: &LogicalDatabaseWitness,
+) -> bool {
+    effects.from_version == forecast.from_version
+        && effects.to_version == forecast.to_version
+        && effects.content_hash_rows_rebuilt == forecast.content_hash_rows_rebuilt
+        && effects.gate_result_history_created == forecast.gate_result_history_created
+        && effects.gate_reporter_columns_added == forecast.gate_reporter_columns_added
+        && effects.comment_revisions_added == forecast.comment_revisions_added
+        && effects.prerequisites_column_added == forecast.prerequisites_column_added
+        && effects.dependency_type_key_added == forecast.dependency_type_key_added
+        && effects.legacy_v15_tables_converted == forecast.legacy_v15_conversion.is_some()
+        && effects.schema19_runtime_upgrade == forecast.schema19_runtime_upgrade
+        && effects.post_migration_maintenance_completed == forecast.post_migration_maintenance
+        && after.user_version == forecast.to_version
+        && integrity_check_is_clean(&after.integrity_check)
 }
 
 fn persist_preinstall_restored_marker(
@@ -6237,6 +6290,24 @@ fn validate_applied_receipt_for_path(
     db_path: &Path,
     run_dir: &Path,
 ) -> Result<()> {
+    if applied.database_path != db_path.display().to_string() {
+        return Err(BeadsError::internal(format!(
+            "schema migration run {} belongs to {}, not {}",
+            args.run_id,
+            applied.database_path,
+            db_path.display()
+        )));
+    }
+    validate_prepared_applied_pair(applied, &args.run_id, run_dir)?;
+    let marker: CommitReadyMigrationReceipt = read_json(&run_dir.join("commit-ready.json"))?;
+    validate_applied_against_commit_ready(applied, &marker, run_dir)
+}
+
+fn validate_prepared_applied_pair(
+    applied: &AppliedMigrationReceipt,
+    run_id: &str,
+    run_dir: &Path,
+) -> Result<()> {
     validate_raw_family_witness(&applied.raw_before)?;
     validate_schema19_preservation_profile(&applied.forecast)?;
     if let Some(raw_after) = applied.raw_after.as_ref() {
@@ -6248,30 +6319,20 @@ fn validate_applied_receipt_for_path(
             applied.schema_version
         )));
     }
-    if applied.run_id != args.run_id {
+    if applied.run_id != run_id {
         return Err(BeadsError::internal(format!(
-            "applied receipt run-id mismatch (path={}, receipt={})",
-            args.run_id, applied.run_id
-        )));
-    }
-    if applied.database_path != db_path.display().to_string() {
-        return Err(BeadsError::internal(format!(
-            "schema migration run {} belongs to {}, not {}",
-            args.run_id,
-            applied.database_path,
-            db_path.display()
+            "applied receipt run-id mismatch (path={run_id}, receipt={})",
+            applied.run_id
         )));
     }
     if applied.attested != applied.attestation_errors.is_empty() {
         return Err(BeadsError::internal(format!(
-            "schema migration run {} has an internally inconsistent attestation receipt",
-            args.run_id
+            "schema migration run {run_id} has an internally inconsistent attestation receipt"
         )));
     }
     if applied.raw_after.is_none() && applied.logical_after.is_none() {
         return Err(BeadsError::internal(format!(
-            "schema migration run {} has no committed-state witness and cannot be safely undone",
-            args.run_id
+            "schema migration run {run_id} has no committed-state witness and cannot be safely undone"
         )));
     }
 
@@ -6282,8 +6343,7 @@ fn validate_applied_receipt_for_path(
     )?;
     if !constant_time_text_eq(&recomputed_token, &applied.plan_token) {
         return Err(BeadsError::internal(format!(
-            "schema migration run {} has a plan token that does not bind its recorded pre-state",
-            args.run_id
+            "schema migration run {run_id} has a plan token that does not bind its recorded pre-state"
         )));
     }
 
@@ -6291,8 +6351,7 @@ fn validate_applied_receipt_for_path(
     let prepared_sha256 = file_sha256(&prepared_path)?;
     if !constant_time_text_eq(&prepared_sha256, &applied.prepared_receipt_sha256) {
         return Err(BeadsError::internal(format!(
-            "schema migration run {} failed its prepared-to-applied receipt hash chain",
-            args.run_id
+            "schema migration run {run_id} failed its prepared-to-applied receipt hash chain"
         )));
     }
     let prepared: PreparedMigrationReceipt = read_json(&prepared_path)?;
@@ -6306,12 +6365,9 @@ fn validate_applied_receipt_for_path(
         || prepared.logical_before != applied.logical_before
     {
         return Err(BeadsError::internal(format!(
-            "schema migration run {} has inconsistent prepared and applied receipts",
-            args.run_id
+            "schema migration run {run_id} has inconsistent prepared and applied receipts"
         )));
     }
-    let marker: CommitReadyMigrationReceipt = read_json(&run_dir.join("commit-ready.json"))?;
-    validate_applied_against_commit_ready(applied, &marker, run_dir)?;
     Ok(())
 }
 
@@ -9011,21 +9067,31 @@ mod tests {
 
         impl ReceiptRun {
             fn new(beads_dir: &Path, db_path: &Path, run_id: &str) -> Self {
+                Self::with_versions(beads_dir, db_path, run_id, 19, 19)
+            }
+
+            fn with_versions(
+                beads_dir: &Path,
+                db_path: &Path,
+                run_id: &str,
+                from: u32,
+                to: u32,
+            ) -> Self {
                 fs::create_dir_all(beads_dir).unwrap();
                 fs::create_dir_all(db_path.parent().unwrap()).unwrap();
                 if !db_path.exists() {
                     fs::write(db_path, b"receipt tests must not open SQLite").unwrap();
                 }
                 let forecast: MigrationForecast = serde_json::from_value(serde_json::json!({
-                    "from_version": 19,
-                    "to_version": 19,
+                    "from_version": from,
+                    "to_version": to,
                     "content_hash_rows_rebuilt": 0,
-                    "gate_result_history_created": false,
+                    "gate_result_history_created": from < 17,
                     "post_migration_maintenance": true,
                 }))
                 .unwrap();
                 let logical_before = LogicalDatabaseWitness {
-                    user_version: 19,
+                    user_version: from,
                     integrity_check: "page 54 is never used".to_owned(),
                     schema_sha256: "1".repeat(64),
                     contents_sha256: "2".repeat(64),
@@ -9044,6 +9110,7 @@ mod tests {
                     logical_before: logical_before.clone(),
                 };
                 let logical_after = LogicalDatabaseWitness {
+                    user_version: to,
                     integrity_check: "ok".to_owned(),
                     ..logical_before
                 };
@@ -9065,10 +9132,13 @@ mod tests {
                     &self.db_path,
                     &self.logical_after,
                     ReviewedSchemaMigrationEffectsReceipt {
-                        from_version: 19,
-                        to_version: 19,
+                        from_version: self.prepared.forecast.from_version,
+                        to_version: self.prepared.forecast.to_version,
                         content_hash_rows_rebuilt: 0,
-                        gate_result_history_created: false,
+                        gate_result_history_created: self
+                            .prepared
+                            .forecast
+                            .gate_result_history_created,
                         prerequisites_column_added: false,
                         gate_reporter_columns_added: false,
                         comment_revisions_added: false,
@@ -9196,6 +9266,97 @@ mod tests {
             let beads = temp.path().join(".beads");
             let run = ReceiptRun::new(&beads, &beads.join("beads.db"), "receipt-run");
             (temp, run)
+        }
+
+        fn markerless_pair(run: &ReceiptRun, temp: &TempDir) -> AppliedMigrationReceipt {
+            run.commit_ready();
+            let applied = run.applied();
+            fs::rename(
+                run.run_dir.join("commit-ready.json"),
+                temp.path().join("marker"),
+            )
+            .unwrap();
+            applied
+        }
+
+        #[test]
+        fn attested_schema17_pair_admits_reads_and_observation_without_rewriting_history() {
+            let temp = tempfile::tempdir().unwrap();
+            let beads = temp.path().join(".beads");
+            let db = beads.join("beads.db");
+            let run = ReceiptRun::with_versions(&beads, &db, "historical", 14, 17);
+            markerless_pair(&run, &temp);
+            let before = file_bytes(&beads);
+            run.admit().unwrap();
+            with_database_transition_observation(&beads, &db, || Ok(())).unwrap();
+            assert_eq!(file_bytes(&beads), before);
+
+            let later = ReceiptRun::new(&beads, &db, "later");
+            later.commit_ready();
+            assert!(later.refused_without_changes().contains("unfinished apply"));
+        }
+
+        #[test]
+        fn markerless_apply_requires_intact_historical_evidence() {
+            for damage in [
+                "modern",
+                "digest",
+                "token",
+                "effects",
+                "raw",
+                "logical",
+                "unattested",
+                "run",
+                "undo",
+                "failure",
+                "hash",
+                "integrity",
+                "no main",
+            ] {
+                let temp = tempfile::tempdir().unwrap();
+                let beads = temp.path().join(".beads");
+                let db = beads.join("beads.db");
+                let run = if damage == "modern" {
+                    ReceiptRun::new(&beads, &db, "modern")
+                } else {
+                    ReceiptRun::with_versions(&beads, &db, "historical", 14, 17)
+                };
+                let mut applied = markerless_pair(&run, &temp);
+                let after = applied.logical_after.as_mut().unwrap();
+                match damage {
+                    "modern" => {}
+                    "digest" => applied.prepared_receipt_sha256 = "0".repeat(64),
+                    "token" => applied.plan_token = "0".repeat(64),
+                    "effects" => applied.effects.gate_result_history_created = false,
+                    "raw" => applied.raw_after = None,
+                    "no main" => {
+                        let main = &mut applied.raw_after.as_mut().unwrap().components[0];
+                        main.present = false;
+                        main.length = None;
+                        main.sha256 = None;
+                        main.unix_mode = None;
+                    }
+                    "hash" => after.contents_sha256.clear(),
+                    "integrity" => after.integrity_check.clear(),
+                    "logical" => after.user_version = 14,
+                    "unattested" => {
+                        applied.attested = false;
+                        applied.attestation_errors.push("failed".to_owned());
+                    }
+                    "run" => applied.run_id = "foreign".to_owned(),
+                    "undo" => {
+                        run.undo_prepared(&applied);
+                    }
+                    "failure" => run.failed(true),
+                    _ => unreachable!(),
+                }
+                fs::write(
+                    run.run_dir.join("applied.json"),
+                    serde_json::to_vec_pretty(&applied).unwrap(),
+                )
+                .unwrap();
+                run.refused_without_changes();
+            }
         }
 
         #[test]

@@ -3120,6 +3120,13 @@ asks for a new plan. If installation was interrupted, applying the same token
 uses the existing recovery protocol to identify the live generation, retain
 the original family and complete or refuse the run safely.
 
+Early schema-17 migrations recorded only `prepared.json` and `applied.json`.
+Startup accepts that pair when the run, database path, plan token, prepared
+digest, effects and committed witnesses agree and the apply was attested.
+This check leaves the archive intact. It grants no permission to resume or
+undo a replacement. A newer migration still needs its `commit-ready.json`,
+and an incomplete undo still blocks startup.
+
 When recovery restores the exact original family before retrying installation,
 it retains any earlier `failed.json` unchanged and records
 `preinstall-restored.json`. That terminal receipt binds the commit-ready and
