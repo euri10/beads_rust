@@ -3627,15 +3627,25 @@ fn build_plan(db_path: &Path) -> Result<MigrationPlanReceipt> {
              Apply retains the complete original SQLite family and verifies the exact projected \
              state before installation, recovery, and undo"
                 .to_string()
-        } else if from == 19 {
-            "the schema-19 to schema-20 upgrade adds nullable gate reporter audit fields and \
-             any missing reviewed v0.7.6 runtime additions. Every existing verdict, raw value, \
-             hidden rowid, sequence reservation, and operator schema is preserved; historical \
-             assignees and overrides remain unknown. The token binds the complete source \
-             preservation witness. Replacing only the executable is not a safe downgrade: \
-             use receipt-bound undo before further writes or restore the complete pre-upgrade \
-             database family"
-                .to_string()
+        } else if matches!(from, 19 | 20) {
+            let changes = if from == 19 {
+                "nullable gate reporter audit fields, comment revisions, and any missing \
+                 reviewed v0.7.6 runtime additions. Historical assignees and overrides remain unknown"
+            } else {
+                "comment revisions"
+            };
+            let maintenance = if integrity_clean {
+                ""
+            } else {
+                " Apply will repair the page layout and require a clean integrity check."
+            };
+            format!(
+                "the schema-{from} to schema-{target} upgrade adds {changes}.{maintenance} Every existing \
+                 verdict, raw value, hidden rowid, sequence reservation, and operator schema \
+                 is preserved. The token binds the complete source preservation witness. \
+                 Replacing only the executable is not a safe downgrade. Use receipt-bound undo \
+                 before further writes or restore the complete pre-upgrade database family"
+            )
         } else if integrity_clean {
             "review the forecast and retain this receipt; apply will recompute the complete \
              logical witness and refuse semantic drift, then back up the current raw SQLite \
@@ -12263,6 +12273,14 @@ mod tests {
         let plan = build_plan(&migration.db_path).unwrap();
         let forecast = plan.forecast.as_ref().unwrap();
         assert_eq!((forecast.from_version, forecast.to_version), (20, 21));
+        assert!(
+            plan.note
+                .contains(&format!("schema-20 to schema-{}", plan.to_version)),
+            "{}",
+            plan.note
+        );
+        assert!(plan.note.contains("comment revisions"));
+        assert!(!plan.note.contains("gate reporter"));
         assert!(forecast.comment_revisions_added);
         assert!(!forecast.gate_reporter_columns_added);
         assert!(forecast.schema19_preservation.is_some());

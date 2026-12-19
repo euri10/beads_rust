@@ -1783,7 +1783,7 @@ case normalization are rejected, and endpoints must belong to
 `workflow.statuses` when that vocabulary is configured. These checks prevent a
 misspelled or shadowed rule from silently omitting a protected gate.
 
-The audit fields use database schema 20. An existing schema-19 workspace requires
+Schema 20 introduced the audit fields. An existing schema-19 workspace requires
 the explicit reviewed migration: inspect `br doctor migrate-schema plan --json`,
 then use its apply token or `br doctor migrate-schema heal` after reviewing the
 preservation and downgrade guidance. Ordinary commands do not automatically
@@ -2939,14 +2939,14 @@ flag pair. If a safe snapshot cannot be read, the command refuses instead of
 opening the original database for recovery.
 
 The explicit migrator can upgrade the attested schema-4 layout from released
-`br 0.1.27`, or reviewed source schemas 13-19, through the migration below.
+`br 0.1.27`, or reviewed source schemas 13-20, through the migration below.
 The migrator witnesses the complete database and retains a recovery bundle
 and undo receipt. A version stamp alone does not establish eligibility:
 unreviewed core columns, constraints, indexes, or reserved destination tables
 stop the command. Unsupported versions, including 0 and 7, remain refused. A
 refused migration never falls through to automatic JSONL reconstruction, and
 the error preserves its specific refusal reason.
-The schema-19 to schema-20 transition described below requires an explicit
+Upgrading schema 19 or 20 to schema 21 requires an explicit
 `migrate-schema apply` or `heal`. Ordinary writes, including
 `sync --import-only`, refuse a database that needs that transition and name
 the inspection command; they do not install its missing structures. Generic
@@ -2954,8 +2954,9 @@ the inspection command; they do not install its missing structures. Generic
 repair session or reconstructing data from JSONL.
 
 **Current-version maintenance also requires an admitted layout.** A database
-must satisfy the complete schema-20 contract, including the gate reporter audit
-fields. A current version stamp does not authorize generic table reconstruction. Before ordinary schema maintenance, br checks the declared
+must satisfy the complete schema-21 contract, including the gate reporter audit
+fields and comment revisions. A current version stamp does not authorize generic
+table reconstruction. Before ordinary schema maintenance, br checks the declared
 columns, constraints, primary and foreign keys, and existing indexes of its
 core and workflow tables. Extra authoritative columns, changed constraints,
 missing authoritative tables, and unknown index definitions refuse before
@@ -3023,7 +3024,7 @@ bound to the original database path and state. Previewing undo still validates
 the receipt, backup, and preservation proofs; actual apply or undo repeats its
 checks under exclusive write authority.
 
-**v0.7.6 schema-19 to schema-20 upgrade.** A database can declare schema 19 while
+**Upgrading schema 19 or 20 to schema 21.** A database can declare schema 19 while
 still lacking the indexed JSONL receipt table and durable close attribution.
 Main introduced those requirements in
 [`6b8fd6c9`](https://github.com/Dicklesworthstone/beads_rust/commit/6b8fd6c90d1ac2cc746f2dc07e14aa2a11ae8d03)
@@ -3036,9 +3037,11 @@ checked the runtime layout. That produced the read refusal and contradictory
 [#596](https://github.com/Dicklesworthstone/beads_rust/issues/596).
 
 `doctor --json` reports the required migration as `schema.runtime`; `plan` and
-`heal --dry-run` inspect the source layout. Fresh plans now target schema 20 and
-report `forecast.gate_reporter_columns_added: true`. The reviewed migration
-adds nullable `gate_result_history.assignee_at_report` and `override_reason`,
+`heal --dry-run` inspect the source layout. Plans from both versions target
+schema 21 and report `forecast.comment_revisions_added: true` for the nullable
+`comments.revision` column. Schema 20 already has the gate reporter fields.
+Only plans from schema 19 also report `forecast.gate_reporter_columns_added: true`
+and add nullable `gate_result_history.assignee_at_report` and `override_reason`,
 plus either of the older runtime additions when still absent. These known
 additions do not authorize arbitrary schema repair. Pending merge metadata
 refuses the transition, including an empty or malformed receipt. Preserve the
@@ -3048,9 +3051,8 @@ resolve the merge.
 
 Previously installed same-version schema-19 receipts retain their original
 `schema19_runtime_upgrade.jsonl_row_receipts_created` and
-`closed_by_column_added` meanings for guarded recovery and undo. Fresh plans
-use the versioned 19-to-20 migration; historical receipt compatibility does
-not admit a schema-19 database to ordinary schema-20 operation.
+`closed_by_column_added` meanings for guarded recovery and undo. Historical
+receipts do not admit an older database to ordinary schema-21 operation.
 
 Apply the plan token using the lifecycle below, or run
 `br doctor migrate-schema heal` to plan and apply the same reviewed upgrade.
@@ -3065,7 +3067,7 @@ change future ID allocation, so a rowid-independent preservation proof is
 insufficient. Keep the original database and resolve that allocation state
 explicitly; the migrator does not discard or merge sequence reservations.
 New receipts start empty and newly
-added `closed_by`, `assignee_at_report`, and `override_reason` values start
+added `closed_by`, `assignee_at_report`, `override_reason`, and `revision` values start
 `NULL`; existing receipt rows, known closing actors, and every historical gate
 verdict remain exact. Event history, configuration and metadata, workflow and
 capacity records, relations, dirty/export bookkeeping, child allocation
@@ -3073,7 +3075,7 @@ reservations and extension-table records remain in active storage. No audit
 actor is guessed and no issue is reconstructed from JSONL. JSONL and
 configuration files remain untouched.
 
-New plans from schema 19 also include `forecast.schema19_preservation`:
+New plans from schemas 19 and 20 also include `forecast.schema19_preservation`:
 
 ```json
 {
@@ -3159,7 +3161,7 @@ the dry run reports its planner result and audit error separately. An audit
 cannot turn a refused migration into an eligible one.
 
 The explicit receipt-bound lifecycle is available for supported older versions,
-including the reviewed schema-19 to schema-20 transition:
+including the reviewed upgrades from schema 19 or 20 to schema 21:
 
 ```bash
 # Read-only inspection. Save and review the complete JSON receipt.
@@ -3184,9 +3186,9 @@ br doctor migrate-schema undo \
 `plan` accepts the explicitly reviewed transitions from source schema 4 (the
 released `br 0.1.27` layout), 13, 14, 15 (the #388 gate-history schema), 16 (the
 #384 capacity-exemptions schema created by the released v0.2.19 binary), 17
-(capacity occupancy), 18 (prerequisites), and 19 (typed dependency identity)
-to the current schema 20. The
-schema-4 profile appends the
+(capacity occupancy), 18 (prerequisites), 19 (typed dependency identity), and
+20 (gate reporter audit fields) to the current schema 21.
+The schema-4 profile appends the
 local provenance, agent context, prerequisite, and event attribution columns,
 creates the missing empty workflow tables, and refreshes only the derived
 issue content hashes. It preserves original issue, relation, event, and

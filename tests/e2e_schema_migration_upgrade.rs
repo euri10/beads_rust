@@ -1237,11 +1237,13 @@ fn released_schema19_plan_apply_undo_preserves_every_original_value() {
     assert_eq!(plan["eligible"], true);
     assert_eq!(plan["from_version"], 19);
     assert_eq!(plan["to_version"], current_schema_version());
+    let note = plan["note"].as_str().expect("plan note");
     assert!(
-        plan["note"]
-            .as_str()
-            .is_some_and(|note| note.contains("v0.7.6") && note.contains("not a safe downgrade"))
+        note.contains(&format!("schema-19 to schema-{}", plan["to_version"])),
+        "{note}"
     );
+    assert!(note.contains("gate reporter") && note.contains("comment revisions"));
+    assert!(note.contains("v0.7.6") && note.contains("not a safe downgrade"));
     assert!(plan["forecast"]["schema19_runtime_upgrade"].is_null());
     assert_eq!(plan["forecast"]["gate_reporter_columns_added"], true);
     assert_eq!(plan["forecast"]["comment_revisions_added"], true);
