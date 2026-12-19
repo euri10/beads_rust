@@ -943,7 +943,7 @@ fn e2e_harness_label_rename_fresh() {
 /// This test runs rename on an isolated copy of the real dataset
 #[test]
 fn e2e_harness_label_rename_real_dataset() {
-    use std::process::Command;
+    use common::dataset_registry::DatasetIntegrityGuard;
     let _log = common::test_log("e2e_harness_label_rename_real_dataset");
 
     let Some(isolated) = isolated_beads_rust_replay("e2e_harness_label_rename_real_dataset", false)
@@ -952,77 +952,45 @@ fn e2e_harness_label_rename_real_dataset() {
         return;
     };
 
-    // First, list all labels to find one we can rename
-    let list_output = Command::new(assert_cmd::cargo::cargo_bin!("br"))
-        .args(["label", "list-all", "--json"])
-        .current_dir(isolated.workspace_root())
-        .env("NO_COLOR", "1")
-        .output()
-        .expect("run br label list-all");
+    let mut source =
+        DatasetIntegrityGuard::from_path(&isolated.metadata.source_path, &isolated.metadata.name)
+            .unwrap();
+    source.verify_before().assert_ok();
+    let root = isolated.workspace_root();
+    // Import incoming revisions before reconciling database-only issues.
+    // An import alone can leave omissions that block the next export.
+    corpus_json(root, &["sync", "--import-only", "--json"]);
+    corpus_json(root, &["sync", "--merge", "--json"]);
+    let ready = corpus_json(root, &["sync", "--status", "--json"]);
+    assert_eq!(ready["workspace_health"], "healthy", "{ready}");
+    assert_eq!(ready["coverage_drift"], false);
 
-    let list_stdout = String::from_utf8_lossy(&list_output.stdout).to_string();
-    assert!(list_output.status.success(), "list-all failed");
-
-    let list_payload = harness_extract_json(&list_stdout);
-    let labels: Value = serde_json::from_str(&list_payload).expect("list-all json");
-    let labels_arr = labels.as_array().unwrap();
-
-    if labels_arr.is_empty() {
-        eprintln!("No labels in dataset, skipping rename test");
-        return;
-    }
-
-    // Pick a label to rename (first one)
-    let old_name = labels_arr[0]["label"].as_str().unwrap();
-    let old_count = labels_arr[0]["count"].as_i64().unwrap();
+    let labels = corpus_json(root, &["label", "list-all", "--json"]);
+    let old_name = labels[0]["label"]
+        .as_str()
+        .expect("expected an existing label");
+    let mut expected = label_memberships(root);
+    let ids = expected.remove(old_name).expect("listed label has members");
+    assert!(!ids.is_empty());
+    assert_eq!(labels[0]["count"], ids.len());
     let new_name = format!("{old_name}-renamed");
-
-    // Perform rename
-    let rename_output = Command::new(assert_cmd::cargo::cargo_bin!("br"))
-        .args(["label", "rename", old_name, &new_name, "--json"])
-        .current_dir(isolated.workspace_root())
-        .env("NO_COLOR", "1")
-        .output()
-        .expect("run br label rename");
-
-    let rename_stdout = String::from_utf8_lossy(&rename_output.stdout).to_string();
-    let rename_stderr = String::from_utf8_lossy(&rename_output.stderr).to_string();
-
-    assert!(
-        rename_output.status.success(),
-        "label rename failed: {rename_stderr}"
-    );
-
-    // Verify JSON output
-    let rename_payload = harness_extract_json(&rename_stdout);
-    let result: Value = serde_json::from_str(&rename_payload).expect("rename json");
+    assert!(expected.insert(new_name.clone(), ids).is_none());
+    let result = corpus_json(root, &["label", "rename", old_name, &new_name, "--json"]);
 
     assert_eq!(result["old_name"], old_name);
     assert_eq!(result["new_name"], new_name);
-    assert_eq!(
-        result["affected_issues"], old_count,
-        "affected_issues should match original count"
+    assert_eq!(result["affected_issues"], labels[0]["count"]);
+    corpus_json(root, &["sync", "--flush-only", "--json"]);
+    assert_eq!(label_memberships(root), expected);
+    let after = corpus_json(root, &["label", "list-all", "--json"]);
+    let inventory = after.as_array().unwrap();
+    assert!(!inventory.iter().any(|l| l["label"] == old_name));
+    assert!(
+        inventory
+            .iter()
+            .any(|l| l["label"] == new_name && l["count"] == labels[0]["count"])
     );
-
-    // Verify list-all shows new label, not old
-    let verify_output = Command::new(assert_cmd::cargo::cargo_bin!("br"))
-        .args(["label", "list-all", "--json"])
-        .current_dir(isolated.workspace_root())
-        .env("NO_COLOR", "1")
-        .output()
-        .expect("run br label list-all verify");
-
-    let verify_stdout = String::from_utf8_lossy(&verify_output.stdout).to_string();
-
-    let verify_payload = harness_extract_json(&verify_stdout);
-    let verify_labels: Value = serde_json::from_str(&verify_payload).expect("verify json");
-    let verify_arr = verify_labels.as_array().unwrap();
-
-    let old_exists = verify_arr.iter().any(|l| l["label"] == old_name);
-    let new_exists = verify_arr.iter().any(|l| l["label"] == new_name);
-
-    assert!(!old_exists, "old label should not exist after rename");
-    assert!(new_exists, "new label should exist after rename");
+    source.verify_after().assert_ok();
 }
 
 /// Test label list-all with empty workspace
