@@ -7817,7 +7817,8 @@ fn insert_key_value(layer: &mut ConfigLayer, key: &str, value: String) {
     // are stored under the same canonical key as `issue_prefix`. Preserve
     // external project identifiers, which must match dependency IDs exactly.
     let canonical = canonical_config_key(key);
-    if is_startup_key(key) {
+    // Dotted environment aliases must land in the same map as CLI and YAML keys.
+    if is_startup_key(&canonical) {
         layer.startup.insert(canonical, value);
     } else {
         layer.runtime.insert(canonical, value);

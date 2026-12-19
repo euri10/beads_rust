@@ -100,6 +100,14 @@ fn e2e_config_precedence_cli_over_env_project() {
     let project_config = workspace.root.join(".beads").join("config.yaml");
     fs::write(&project_config, "lock-timeout: 2500\n").expect("write project config");
 
+    let project = run_br(
+        &workspace,
+        ["config", "get", "lock-timeout"],
+        "get_project_lock_timeout",
+    );
+    assert!(project.status.success(), "{}", project.stderr);
+    assert_eq!(project.stdout.trim(), "2500");
+
     // Env overrides project
     let env_vars = vec![("BD_LOCK_TIMEOUT", "3000")];
     let get_env = run_br_with_env(
