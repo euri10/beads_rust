@@ -4135,6 +4135,20 @@ fn restored_export_no_op_import_does_not_starve_concurrent_commands() {
     assert!(local.status.success(), "{}", local.stderr);
     fs::write(jsonl_path(&ws), &old_export).unwrap();
 
+    // Strict reads report the restored generation without importing it.
+    let stale = run_br(
+        &ws,
+        ["--no-auto-flush", "show", &seed, "--json"],
+        "skip_stale",
+    );
+    assert!(!stale.status.success());
+    assert!(
+        stale
+            .stdout
+            .contains("Read-only command found JSONL changes requiring import"),
+        "{stale:?}"
+    );
+
     // An independent workspace holds only an alias's inode authority. The
     // importer can acquire this workspace and canonical-family flocks first,
     // then must wait at the shared database inode. Its competitors therefore
@@ -4161,6 +4175,7 @@ fn restored_export_no_op_import_does_not_starve_concurrent_commands() {
     assert_eq!(family_locks.len(), 1, "one original database family");
     let log_path = ws.root.join("skip_import.log");
     let log = fs::File::create(&log_path).unwrap();
+    let report_path = ws.root.join("skip_import.json");
     let started = Instant::now();
     let mut command = Command::new(assert_cmd::cargo::cargo_bin!("br"));
     for (key, _) in std::env::vars_os() {
@@ -4186,18 +4201,18 @@ fn restored_export_no_op_import_does_not_starve_concurrent_commands() {
             .env("NO_COLOR", "1")
             .env("PATH", common::cli::deduplicated_br_path())
             .env("BR_HISTORY_MIN_INTERVAL_SECS", "0")
-            .args(["--no-auto-flush", "-v", "show", &seed, "--json"])
-            .stdout(Stdio::null())
+            .args(["--no-auto-flush", "-v", "sync", "--import-only", "--json"])
+            .stdout(Stdio::from(fs::File::create(&report_path).unwrap()))
             .stderr(Stdio::from(log))
             .spawn()
             .unwrap(),
     );
-    // Tracing is deliberately deferred until read startup releases authority.
-    // Kernel locks, not a delayed log marker, establish the overlap here.
+    // Kernel locks establish overlap before the import can apply.
     loop {
         assert!(
             importer.0.try_wait().unwrap().is_none(),
-            "importer exited before admission"
+            "importer exited before admission: {}",
+            fs::read_to_string(&log_path).unwrap()
         );
         #[cfg(target_os = "linux")]
         let child_owns_lock = child_owns_workspace(&importer.0, &workspace_lock);
@@ -4217,21 +4232,7 @@ fn restored_export_no_op_import_does_not_starve_concurrent_commands() {
         // On assertion failure this local releases the inode before the
         // scope joins its competing commands, so cleanup remains bounded.
         let inode_blocker = blocker;
-        let reader = scope.spawn(|| {
-            run_br(
-                &ws,
-                [
-                    "--lock-timeout",
-                    "10000",
-                    "--no-auto-flush",
-                    "show",
-                    &seed,
-                    "--json",
-                ],
-                "skip_reader",
-            )
-        });
-        let writer = scope.spawn(|| {
+        let add_comment = |text, label| {
             run_br(
                 &ws,
                 [
@@ -4241,11 +4242,14 @@ fn restored_export_no_op_import_does_not_starve_concurrent_commands() {
                     "comments",
                     "add",
                     &seed,
-                    "concurrent writer",
+                    text,
                 ],
-                "skip_writer",
+                label,
             )
-        });
+        };
+        let writer = scope.spawn(move || add_comment("concurrent writer", "skip_writer"));
+        let second_writer =
+            scope.spawn(move || add_comment("second queued writer", "skip_second_writer"));
         let queue = beads_dir(&ws).join(".write-waiters.lock");
         let queued_at = Instant::now();
         loop {
@@ -4278,10 +4282,21 @@ fn restored_export_no_op_import_does_not_starve_concurrent_commands() {
         // inode lock, so every command that opens the database after the
         // release sees a single link.
         fs::remove_file(&alias).unwrap();
-        drop(inode_blocker);
-        let reader = reader.join().unwrap();
-        let writer = writer.join().unwrap();
+        // A read explicitly allowing stale data can finish while both
+        // writers are queued and the importer still holds the workspace.
+        let reader = run_br(
+            &ws,
+            ["--allow-stale", "--no-auto-flush", "show", &seed, "--json"],
+            "skip_reader",
+        );
         assert!(reader.status.success(), "reader starved: {}", reader.stderr);
+        assert!(reader.stdout.contains(&seed));
+        assert!(importer.0.try_wait().unwrap().is_none());
+        assert!(held_lock(&workspace_lock));
+        drop(inode_blocker);
+        let second = second_writer.join().unwrap();
+        let writer = writer.join().unwrap();
+        assert!(second.status.success(), "writer starved: {}", second.stderr);
         assert!(writer.status.success(), "writer starved: {}", writer.stderr);
     });
     assert!(
@@ -4290,10 +4305,10 @@ fn restored_export_no_op_import_does_not_starve_concurrent_commands() {
         fs::read_to_string(&log_path).unwrap()
     );
     let log = fs::read_to_string(&log_path).unwrap();
-    assert!(
-        log.contains("imported_count=0"),
-        "expected a no-op import: {log}"
-    );
+    let report = parse_json_value(&fs::read_to_string(report_path).unwrap());
+    assert_eq!(report["created"], 0, "{report}");
+    assert_eq!(report["updated"], 0, "{report}");
+    assert_eq!(report["skipped"], lines.len(), "{report}");
     let apply_line = log
         .lines()
         .find(|line| line.contains("issue rows, relations, and export hashes written"))
@@ -4317,4 +4332,5 @@ fn restored_export_no_op_import_does_not_starve_concurrent_commands() {
     assert!(comments.status.success(), "{}", comments.stderr);
     assert!(comments.stdout.contains("local before restore"));
     assert!(comments.stdout.contains("concurrent writer"));
+    assert!(comments.stdout.contains("second queued writer"));
 }
