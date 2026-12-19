@@ -1090,6 +1090,26 @@ mod tests {
     /// same golden as the plain run, with the colour carried as styling.
     #[test]
     fn test_render_tree_golden_colored_in_terminal_mode() {
+        // Crossterm caches NO_COLOR process-wide. Give this golden a color
+        // terminal without changing the environment of concurrent tests.
+        if std::env::var_os("NO_COLOR").is_some_and(|value| !value.is_empty()) {
+            let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+                .args([
+                    "--exact",
+                    "cli::commands::list::tests::test_render_tree_golden_colored_in_terminal_mode",
+                ])
+                .env_remove("NO_COLOR")
+                .output()
+                .expect("run colored tree golden");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
         init_logging();
         let ctx = OutputContext::with_mode(OutputMode::Rich);
         let issues = tree_fixture();
