@@ -3,7 +3,8 @@
 //! retain their bytes. An ordinary mutation must refuse an orphan WAL that
 //! holds frames because its unflushed state cannot be established without
 //! the main database; a header-only WAL holds none, so the rebuild from
-//! JSONL proceeds. Explicit `br init` applies the same preservation refusal
+//! JSONL can proceed on explicit import. Ordinary reads never rebuild.
+//! Explicit `br init` applies the same preservation refusal
 //! to data-bearing sidecars and quarantines only empty or derived orphans
 //! before creating a fresh database.
 mod common;
@@ -244,34 +245,37 @@ fn missing_database_with_header_only_wal_is_rebuilt_from_jsonl() {
     let wal = header_only_wal();
     fs::write(beads_dir.join("beads.db-wal"), wal).expect("plant header-only wal");
 
-    let listed = br(root, &["list", "--json"]);
-    fs::write(root.join("list.log"), rendered(&listed)).expect("retain list output");
-    assert!(listed.status.success(), "{}", rendered(&listed));
-    assert!(
-        String::from_utf8_lossy(&listed.stdout).contains("survives the lost database"),
-        "rebuilt database lost the flushed issue: {}",
-        rendered(&listed)
-    );
-    assert!(
-        beads_dir.join("beads.db").is_file(),
-        "the database was not rebuilt"
-    );
+    let before = orphan_inventory(&beads_dir);
+    let refused = br(root, &["list", "--json"]);
+    assert_eq!(refused.status.code(), Some(7), "{}", rendered(&refused));
+    let error: serde_json::Value = serde_json::from_slice(&refused.stdout).unwrap();
+    assert_eq!(error["error"]["code"], "CONFIG_ERROR", "{error}");
+    let message = error["error"]["message"].as_str().unwrap();
+    for detail in [
+        "Read-only storage open refused",
+        "No database file exists",
+        "br sync --import-only",
+        "br --no-db",
+    ] {
+        assert!(message.contains(detail), "missing {detail:?}: {message}");
+    }
+    assert_eq!(orphan_inventory(&beads_dir), before);
 
-    // The header bytes are quarantined, not discarded.
-    let recovery = beads_dir.join(".br_recovery");
-    let quarantined: Vec<String> = fs::read_dir(&recovery)
-        .unwrap_or_else(|err| panic!("{} missing: {err}", recovery.display()))
-        .filter_map(Result::ok)
-        .filter_map(|entry| entry.file_name().to_str().map(str::to_owned))
-        .collect();
-    assert!(
-        quarantined
-            .iter()
-            .any(|file| file.starts_with("beads.db-wal.")
-                && fs::read(recovery.join(file)).is_ok_and(|copy| copy == wal)),
-        "header-only wal bytes missing from {}: {quarantined:?}",
-        recovery.display()
-    );
+    let exported = br(root, &["--no-db", "list", "--json"]);
+    assert!(exported.status.success(), "{}", rendered(&exported));
+    let view: serde_json::Value = serde_json::from_slice(&exported.stdout).unwrap();
+    assert_eq!(view["issues"][0]["title"], "survives the lost database");
+    assert_eq!(orphan_inventory(&beads_dir), before);
+
+    let imported = br(root, &["sync", "--import-only", "--json"]);
+    assert!(imported.status.success(), "{}", rendered(&imported));
+    assert!(beads_dir.join("beads.db").is_file());
+    let listed = br(root, &["list", "--json"]);
+    assert!(listed.status.success(), "{}", rendered(&listed));
+    let rebuilt: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert_eq!(rebuilt["issues"], view["issues"]);
+
+    assert_orphans_quarantined(&beads_dir, &[("beads.db-wal", &wal)]);
 
     let created = br(root, &["create", "usable after the rebuild", "--json"]);
     assert!(created.status.success(), "{}", rendered(&created));
@@ -319,11 +323,31 @@ fn init_refuses_orphaned_wal_frames_and_nonempty_journal_without_changes() {
             ] {
                 assert!(message.contains(detail), "missing {detail:?}: {message}");
             }
-            assert_eq!(
-                orphan_inventory(&beads_dir),
-                before,
-                "Init changed original sidecars or recovery evidence on refusal"
-            );
+            // Init takes both write locks before inspecting the family. The
+            // empty files persist, but neither lock may survive the refusal.
+            let mut after = orphan_inventory(&beads_dir);
+            let db_lock = after
+                .keys()
+                .find(|path| {
+                    path.to_str()
+                        .and_then(|name| name.strip_prefix(".br-db-write-"))
+                        .and_then(|name| name.strip_suffix(".lock"))
+                        .is_some_and(|hash| {
+                            hash.len() == 24 && hash.bytes().all(|b| b.is_ascii_hexdigit())
+                        })
+                })
+                .expect("database write lock")
+                .clone();
+            for path in [PathBuf::from(".write.lock"), db_lock] {
+                assert_eq!(after.remove(&path), Some(Some(Vec::new())), "{path:?}");
+                let lock = fs::File::options()
+                    .write(true)
+                    .open(beads_dir.join(path))
+                    .unwrap();
+                lock.try_lock().expect("init released its write lock");
+                lock.unlock().unwrap();
+            }
+            assert_eq!(after, before, "init changed sidecars or recovery evidence");
             assert!(!beads_dir.join("beads.db").exists());
         }
     }
