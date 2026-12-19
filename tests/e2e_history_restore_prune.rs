@@ -24,20 +24,20 @@ use std::fs;
 use std::thread;
 use std::time::Duration;
 
-/// Helper to run sync --flush-only.
-///
-/// The real-dataset fixture is a copy of a live workspace whose DB can
-/// legitimately lag its JSONL (issues merged via git but not yet imported).
-/// Since #405 the exporter's stale-database guard refuses to flush over such
-/// a JSONL instead of silently dropping the unimported issues, so the lossless
-/// order is import-then-flush.
-fn sync_flush(workspace: &BrWorkspace) {
+/// The copied DB and JSONL can each have rows absent from the other.
+/// Import peer updates, then reconcile omissions before making local edits.
+fn reconcile_dataset(workspace: &BrWorkspace) {
     let import = run_br(workspace, ["sync", "--import-only"], "sync_import");
+    assert!(import.status.success(), "import failed: {}", import.stderr);
+    let merge = run_br(workspace, ["sync", "--merge"], "sync_merge");
     assert!(
-        import.status.success(),
-        "import should succeed: {}",
-        import.stderr
+        merge.status.success(),
+        "dataset merge failed: {}",
+        merge.stderr
     );
+}
+
+fn sync_flush(workspace: &BrWorkspace) {
     let sync = run_br(workspace, ["sync", "--flush-only"], "sync_flush");
     assert!(
         sync.status.success(),
@@ -553,33 +553,27 @@ fn e2e_history_restore_with_real_dataset() {
     let history_dir = workspace.root.join(".beads").join(".br_history");
     fs::create_dir_all(&history_dir).expect("create history dir");
 
-    // Create a backup by modifying and syncing
+    reconcile_dataset(&workspace);
+    let active = workspace.root.join(".beads/issues.jsonl");
+    let before = fs::read(&active).unwrap();
+    assert!(!before.is_empty());
     create_issue(&workspace, "Test issue for real dataset", "create_real");
     sync_flush(&workspace);
-
-    // Get the backup
-    let backups = list_backup_files(&workspace);
-    if backups.is_empty() {
-        // Create another change to trigger backup
-        create_issue(
-            &workspace,
-            "Another test issue for real dataset",
-            "create_real_2",
-        );
-        sync_flush(&workspace);
-    }
+    assert!(
+        fs::read(&active).unwrap() != before,
+        "edit was not exported"
+    );
 
     let backups = list_backup_files(&workspace);
-    if backups.is_empty() {
-        eprintln!("No backups created - dataset may have been empty or sync didn't trigger backup");
-        return;
-    }
-
-    let backup_file = &backups[0];
+    let backup_file = backups.last().expect("backup of reconciled dataset");
 
     // Capture backup content
     let backup_path = history_dir.join(backup_file);
     let original_content = fs::read(&backup_path).expect("read backup");
+    assert!(
+        original_content == before,
+        "backup must cover the pre-edit dataset"
+    );
 
     // Restore the backup
     let restore = run_br(
@@ -594,11 +588,10 @@ fn e2e_history_restore_with_real_dataset() {
     );
 
     // Verify content matches
-    let restored_content =
-        fs::read(workspace.root.join(".beads").join("issues.jsonl")).expect("read restored");
-    assert_eq!(
-        restored_content, original_content,
-        "restored content should match backup"
+    assert!(fs::read(active).unwrap() == before, "restore changed bytes");
+    assert!(
+        fs::read(backup_path).unwrap() == original_content,
+        "backup changed"
     );
 }
 
@@ -619,6 +612,7 @@ fn e2e_history_prune_with_real_dataset() {
     };
     fs::create_dir_all(&workspace.log_dir).ok();
 
+    reconcile_dataset(&workspace);
     // Create multiple backups
     for i in 0..4 {
         thread::sleep(Duration::from_millis(1100));
@@ -632,6 +626,14 @@ fn e2e_history_prune_with_real_dataset() {
 
     let backups_before = list_backup_files(&workspace);
 
+    assert!(backups_before.len() > 2, "prune needs excess backups");
+    let newest = &backups_before[backups_before.len() - 2..];
+    let history = workspace.root.join(".beads/.br_history");
+    let retained = newest
+        .iter()
+        .map(|name| fs::read(history.join(name)).unwrap())
+        .collect::<Vec<_>>();
+
     // Prune keeping 2
     let prune = run_br(
         &workspace,
@@ -641,12 +643,13 @@ fn e2e_history_prune_with_real_dataset() {
     assert!(prune.status.success(), "prune failed: {}", prune.stderr);
 
     let backups_after = list_backup_files(&workspace);
-    assert!(
-        backups_after.len() <= 2,
-        "should have at most 2 backups: before={}, after={}",
-        backups_before.len(),
-        backups_after.len()
-    );
+    assert_eq!(backups_after, newest);
+    for (name, bytes) in backups_after.iter().zip(retained) {
+        assert!(
+            fs::read(history.join(name)).unwrap() == bytes,
+            "prune modified {name}"
+        );
+    }
 }
 
 // =============================================================================
