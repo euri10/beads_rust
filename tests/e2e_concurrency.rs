@@ -4043,24 +4043,33 @@ fn e2e_mutating_command_fails_when_write_lock_path_unusable() {
     assert!(init.success, "init failed: {}", init.stderr);
 
     let lock_path = root.join(".beads").join(".write.lock");
-    fs::create_dir_all(&lock_path).expect("replace write lock path with directory");
+    // Init has exited and this tempdir has no other users. Keep its inode.
+    let seeded = fs::File::open(&lock_path).unwrap();
+    seeded.try_lock().expect("init released its lock");
+    fs::rename(&lock_path, root.join("init.lock")).unwrap();
+    seeded.unlock().unwrap();
+    fs::create_dir(&lock_path).unwrap();
+    let database = database_payload_bytes(&root);
+    let export = root.join(".beads/issues.jsonl");
+    let before = fs::read(&export).unwrap();
 
     let create = run_br_in_dir(
         &root,
         ["create", "Should not bypass broken write lock", "--json"],
     );
+    assert_eq!(create.exit_code, Some(7), "{create:?}");
+    let payload: serde_json::Value = serde_json::from_str(&create.stdout).unwrap();
+    assert_eq!(payload["error"]["code"], "CONFIG_ERROR", "{payload}");
+    let message = payload["error"]["message"].as_str().unwrap();
     assert!(
-        !create.success,
-        "mutating command should fail when .write.lock is unusable; stdout={} stderr={}",
-        create.stdout, create.stderr
+        message.contains("Refusing unsafe workspace write lock path")
+            && message.contains(".write.lock")
+            && message.contains("expected a regular file"),
+        "{message}"
     );
-    let combined = format!("{}{}", create.stdout, create.stderr);
-    assert!(
-        (combined.contains("Refusing unsafe workspace write lock path")
-            || combined.contains("Failed to open write lock"))
-            && combined.contains(".write.lock"),
-        "error should explain the unusable write lock path: {combined}"
-    );
+    assert!(lock_path.is_dir());
+    assert!(database_payload_bytes(&root) == database);
+    assert_eq!(fs::read(export).unwrap(), before);
 
     assert_eq!(
         issue_title_count(&root, "Should not bypass broken write lock"),
