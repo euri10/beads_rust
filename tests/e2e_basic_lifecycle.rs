@@ -1325,10 +1325,9 @@ fn run_sync_merge_with_exhausted_publication_names(
             .expect("reserve PID-scoped publication namespace");
     }
 
-    // The child can now acquire the workspace authority and commit its
-    // database transaction. Its subsequent atomic JSONL publication must
-    // exhaust the real create-new namespace rather than relying on Unix mode
-    // bits, which privileged RCH workers may legitimately bypass.
+    // Linux creates a disposable .br-stage file first. These PID-scoped
+    // names block its promotion to retained recovery after database commit,
+    // before publication. This works even on privileged workers.
     drop(write_lock);
     let output = child
         .wait_with_output()
@@ -2817,7 +2816,7 @@ fn e2e_sync_merge_resume_reuses_receipt_tombstone_cutoff() {
         "failure did not report the committed-but-unpublished path:\n{failure_output}"
     );
     assert!(
-        failure_output.contains("Failed to allocate pinned temporary export file"),
+        failure_output.contains("Failed to allocate retained JSONL recovery file"),
         "failure was not the injected post-commit publication denial:\n{failure_output}"
     );
 
@@ -3032,7 +3031,7 @@ fn e2e_pending_merge_gate_refuses_file_only_mutations_without_changing_witnesses
         "fixture did not stop after the database commit:\n{interruption_output}"
     );
     assert!(
-        interruption_output.contains("Failed to allocate pinned temporary export file"),
+        interruption_output.contains("Failed to allocate retained JSONL recovery file"),
         "fixture did not fail at the injected publication denial:\n{interruption_output}"
     );
 
@@ -3447,7 +3446,7 @@ workflow:
         "fixture did not stop after the warning-bearing database commit:\n{interruption_output}"
     );
     assert!(
-        interruption_output.contains("Failed to allocate pinned temporary export file"),
+        interruption_output.contains("Failed to allocate retained JSONL recovery file"),
         "fixture did not fail at the injected publication denial:\n{interruption_output}"
     );
 
