@@ -1,7 +1,7 @@
 //! A WAL sidecar shorter than its 32-byte header (a crash before the header
 //! was fully written) holds no frames under SQLite's recovery rule. It must
-//! never lock the workspace: ordinary commands keep working, the torn bytes
-//! are retained under `.br_recovery/`, and nothing committed is lost. Empty
+//! never lock the workspace: reads leave the family intact, the first writer
+//! retains the torn bytes under `.br_recovery/`, and nothing committed is lost. Empty
 //! and complete header-only WALs are healthy and must be left alone.
 //!
 //! Separately, a WAL that automatic index recovery refuses (here: a complete
@@ -98,6 +98,9 @@ fn torn_wal_never_locks_the_workspace_and_is_retained() {
             if !keep_shm {
                 remove_shm(&workspace);
             }
+            let db = workspace.root.join(".beads/beads.db");
+            let before = fs::read(&db).unwrap();
+            let shm = keep_shm.then(|| fs::read(shm_path(&workspace)).unwrap());
 
             let list = run_br(
                 &workspace,
@@ -115,10 +118,24 @@ fn torn_wal_never_locks_the_workspace_and_is_retained() {
                 "{label}: committed issue missing: {}",
                 list.stdout
             );
+            assert_eq!(fs::read(&db).unwrap(), before);
+            assert_eq!(fs::read(wal_path(&workspace)).unwrap(), torn);
+            assert_eq!(shm_path(&workspace).exists(), keep_shm);
+            if let Some(bytes) = &shm {
+                assert_eq!(&fs::read(shm_path(&workspace)).unwrap(), bytes);
+            }
+            assert!(!recovery_dir(&workspace).exists(), "{label}");
+
+            let create = run_br(
+                &workspace,
+                ["create", "written after quarantine"],
+                &format!("{label}_create"),
+            );
+            assert!(create.status.success(), "{label}: {create:?}");
             assert!(
-                list.stderr.contains("torn") && list.stderr.contains(&format!("{length}-byte")),
+                create.stderr.contains("torn") && create.stderr.contains(&format!("{length}-byte")),
                 "{label}: quarantine must be reported: {}",
-                list.stderr
+                create.stderr
             );
 
             let retained: Vec<PathBuf> = recovery_files(&workspace)
@@ -140,17 +157,6 @@ fn torn_wal_never_locks_the_workspace_and_is_retained() {
                 "{label}: the live family must no longer carry a torn WAL"
             );
 
-            let create = run_br(
-                &workspace,
-                ["create", "written after quarantine"],
-                &format!("{label}_create"),
-            );
-            assert!(
-                create.status.success(),
-                "{label}: writes must work: {} {}",
-                create.stdout,
-                create.stderr
-            );
             let titles = listed_titles(&workspace, &format!("{label}_relist"));
             assert!(titles.iter().any(|title| title == KEPT_TITLE), "{titles:?}");
             assert!(
@@ -246,14 +252,45 @@ fn refused_automatic_recovery_keeps_one_snapshot_per_incident() {
     let run_count =
         || fs::read_dir(&runs_root).map_or(0, |entries| entries.filter_map(Result::ok).count());
 
-    let first = run_br(&workspace, ["list", "--all", "--json"], "first_refusal");
-    assert!(!first.status.success(), "fixture must be refused");
+    let db = workspace.root.join(".beads/beads.db");
+    let before = fs::read(&db).unwrap();
+    let read = run_br(&workspace, ["list", "--all", "--json"], "read_refusal");
+    assert!(!read.status.success(), "{read:?}");
+    assert!(
+        read.stdout.contains("WAL magic 0xeeeeeeee is invalid"),
+        "{read:?}"
+    );
+    assert_eq!(fs::read(&db).unwrap(), before);
+    assert_eq!(fs::read(wal_path(&workspace)).unwrap(), [0xEE; 32]);
+    assert!(!shm_path(&workspace).exists());
+    assert!(!recovery_dir(&workspace).exists());
+
+    let first = run_br(
+        &workspace,
+        ["create", "must not be written", "--json"],
+        "first_refusal",
+    );
+    assert!(!first.status.success(), "{first:?}");
+    assert!(
+        first.stdout.contains("WAL magic 0xeeeeeeee is invalid"),
+        "{first:?}"
+    );
     assert_eq!(
         run_count(),
         1,
         "the first refusal retains one pre-state copy"
     );
     let files_after_first = recovery_files(&workspace);
+    let retained = runs_root
+        .read_dir()
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path()
+        .join("recovery-before");
+    assert_eq!(fs::read(retained.join("beads.db")).unwrap(), before);
+    assert_eq!(fs::read(retained.join("beads.db-wal")).unwrap(), [0xEE; 32]);
 
     for attempt in 0..3 {
         let again = run_br(
@@ -269,6 +306,8 @@ fn refused_automatic_recovery_keeps_one_snapshot_per_incident() {
         );
     }
     assert_eq!(run_count(), 1, "repeated refusals must not add runs");
+    assert_eq!(fs::read(db).unwrap(), before);
+    assert_eq!(fs::read(wal_path(&workspace)).unwrap(), [0xEE; 32]);
     assert_eq!(
         recovery_files(&workspace),
         files_after_first,
