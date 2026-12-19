@@ -83,6 +83,8 @@ pub struct StepReceipt {
 
 struct Runner {
     exe: PathBuf,
+    #[cfg(all(test, unix))]
+    fixture_script: Option<String>,
     root: PathBuf,
     steps: Vec<StepReceipt>,
 }
@@ -90,6 +92,10 @@ struct Runner {
 impl Runner {
     fn spawn(&self, args: &[&str]) -> std::io::Result<Output> {
         let mut cmd = Command::new(&self.exe);
+        #[cfg(all(test, unix))]
+        if let Some(script) = &self.fixture_script {
+            cmd.args(["-c", script, "fixture-br"]);
+        }
         cmd.args(args)
             .current_dir(&self.root)
             .env("NO_COLOR", "1")
@@ -626,6 +632,8 @@ pub fn execute(args: &DoctorArgs, ctx: &OutputContext) -> Result<()> {
     let fs = probe_filesystem(&root);
     let mut runner = Runner {
         exe: exe.clone(),
+        #[cfg(all(test, unix))]
+        fixture_script: None,
         root: root.clone(),
         steps: Vec::new(),
     };
@@ -680,8 +688,6 @@ mod tests {
 
     #[cfg(unix)]
     fn lifecycle_fixture(changed_create: Option<&str>, reply: &str) -> (tempfile::TempDir, Runner) {
-        use std::os::unix::fs::PermissionsExt;
-
         let fixture = tempfile::tempdir().expect("create lifecycle fixture");
         let root = fixture.path().join("workspace with spaces");
         std::fs::create_dir(&root).expect("create fixture workspace");
@@ -700,10 +706,10 @@ mod tests {
         } else {
             r#"[{"id":"self-epic"}]"#
         };
-        let exe = fixture.path().join("fixture-br");
+        // A parallel fork can inherit the script's writable descriptor and
+        // make its first exec fail with ETXTBSY. Pass the script to sh as data.
         let script = format!(
-            r#"#!/bin/sh
-set -eu
+            r#"set -eu
 case "$1" in
     --version) printf '%s\n' 'br selftest fixture' ;;
     init) mkdir -p "$BEADS_DIR"; : > "$BEADS_DIR/beads.db" ;;
@@ -720,13 +726,11 @@ case "$1" in
 esac
 "#
         );
-        std::fs::write(&exe, script).expect("write lifecycle fixture executable");
-        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755))
-            .expect("make lifecycle fixture executable");
         (
             fixture,
             Runner {
-                exe,
+                exe: PathBuf::from("/bin/sh"),
+                fixture_script: Some(script),
                 root,
                 steps: Vec::new(),
             },
@@ -754,7 +758,12 @@ esac
             "missing creation diagnostic: {:?}",
             step.detail
         );
-        assert_eq!(runner.steps.iter().filter(|step| !step.ok).count(), 1);
+        assert_eq!(
+            runner.steps.iter().filter(|step| !step.ok).count(),
+            1,
+            "unexpected prerequisite failure: {:?}",
+            runner.steps
+        );
     }
 
     #[cfg(unix)]
