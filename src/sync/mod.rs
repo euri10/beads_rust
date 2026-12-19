@@ -1549,7 +1549,7 @@ fn open_lock_sidecar(path: &Path, role: &str) -> Result<File> {
 /// While that exclusive hold lasts, new openers wait, so no process starts
 /// reading a WAL that is about to be reset.
 ///
-/// Registration fails closed after [`OPENER_LEASE_WAIT_MS`]. Upgrades are
+/// Registration fails closed after five seconds (`OPENER_LEASE_WAIT_MS`). Upgrades are
 /// serialized while the shared registration is still held, so simultaneous
 /// contenders cannot mistake each other's transition gaps for absent peers.
 #[derive(Debug)]
@@ -4144,9 +4144,9 @@ pub enum PrePublishPortableHistory {
     /// Caller manages workflow-history publication directly (or none needed).
     #[default]
     None,
-    /// Publish via [`crate::portable_history::publish_before_export`].
+    /// Publish the companion before an explicit export.
     Explicit,
-    /// Publish via [`crate::portable_history::publish_before_automatic_export`].
+    /// Publish before an automatic export unless the JSONL has conflict markers.
     Automatic,
 }
 
@@ -13158,8 +13158,8 @@ pub const METADATA_JSONL_CONTENT_HASH: &str = "jsonl_content_hash";
 /// Metadata key for a durable pre-publish flush receipt (#644).
 ///
 /// Written in a SQLite write transaction immediately before `issues.jsonl` is
-/// replaced and cleared atomically inside [`record_verified_jsonl_witness_in_tx`]
-/// when finalization commits.
+/// replaced and cleared in the same transaction that records the verified
+/// JSONL witness when finalization commits.
 pub const METADATA_SYNC_FLUSH_PENDING: &str = "sync_flush_pending_v1";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

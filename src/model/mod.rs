@@ -602,7 +602,7 @@ pub struct Issue {
     /// Source repository for multi-repo support — basename of the
     /// canonicalized parent of `.beads/`. Stable across clones of the
     /// same repo on different machines (different absolute paths
-    /// produce the same basename). See [`canonical_source_repo`] in
+    /// produce the same basename). See `canonical_source_repo` in
     /// `cli::commands::create`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_repo: Option<String>,
@@ -751,7 +751,7 @@ impl Issue {
     /// unambiguous deduplication.
     /// Excludes IDs, timestamps, relations, and tombstone metadata.
     ///
-    /// Delegates to [`crate::util::hash::content_hash`] for the canonical implementation.
+    /// Delegates to [`crate::util::content_hash`] for the canonical implementation.
     #[must_use]
     pub fn compute_content_hash(&self) -> String {
         crate::util::content_hash(self)
@@ -971,7 +971,7 @@ pub struct Dependency {
     ///
     /// A degenerate empty (or whitespace-only) string is coerced to `None` on
     /// deserialization to tolerate legacy JSONL that wrote `"metadata":""`
-    /// instead of omitting the field. See [`deserialize_optional_metadata`].
+    /// instead of omitting the field. See `deserialize_optional_metadata`.
     #[serde(
         default,
         deserialize_with = "deserialize_optional_metadata",

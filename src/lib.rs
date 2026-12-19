@@ -15,7 +15,7 @@
 //! - [`cache`] - Pure cache policies for high-RAM acceleration
 //! - [`coordination`] - Pure swarm coordination evidence contracts
 //! - [`error`] - Error types and handling
-//! - [`format`] - Output formatting (text, JSON)
+//! - [`mod@format`] - Output formatting (text, JSON)
 //! - [`util`] - Utility functions (hashing, time, paths)
 //! - [`write_combining`] - Compatibility contracts for future write combining
 

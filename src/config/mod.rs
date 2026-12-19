@@ -4516,7 +4516,7 @@ impl OpenStorageResult {
     /// Classify the workspace using the canonical health module.
     ///
     /// Combines file-level checks with storage-level anomaly detection
-    /// to produce a single [`WorkspaceClassification`] regardless of
+    /// to produce a single [`crate::health::WorkspaceClassification`] regardless of
     /// which command triggers the evaluation.
     ///
     /// # Errors
@@ -5277,7 +5277,7 @@ impl OpenStorageResult {
         )
     }
 
-    /// Resolve a [`HistoryConfig`] honoring the merged config layer.
+    /// Resolve a [`crate::sync::history::HistoryConfig`] honoring the merged config layer.
     ///
     /// Operators who set `sync.history_enabled: false` (or the inverted
     /// `no-history: true`) get a config with `enabled = false`, which causes

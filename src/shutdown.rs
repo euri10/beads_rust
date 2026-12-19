@@ -2,7 +2,7 @@
 //!
 //! On Unix, the default action for these signals is to terminate the
 //! process *without unwinding the stack*, which means
-//! [`Drop`](std::ops::Drop) impls — including
+//! [`Drop`] impls — including
 //! [`crate::storage::SqliteStorage::drop`] — never run, and WAL frames
 //! that haven't been checkpointed yet are left stranded on disk
 //! (issue #270).

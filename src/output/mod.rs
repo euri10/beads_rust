@@ -15,7 +15,7 @@
 //! 5. Non-TTY stdout → **Plain mode** (piped output)
 //! 6. Otherwise → **Rich mode** (colors, tables, panels)
 //!
-//! The implementation is [`context::OutputContext::detect_mode_with_env`].
+//! [`OutputContext::from_args`] applies these rules to the parsed CLI arguments.
 //!
 //! ## Usage
 //!

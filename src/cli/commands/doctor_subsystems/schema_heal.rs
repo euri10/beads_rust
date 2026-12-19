@@ -9,7 +9,7 @@
 //!
 //! This module separates the two cases:
 //!
-//! 1. [`audit_stale_database`] reads the old database schema-agnostically
+//! 1. `audit_stale_database` reads the old database schema-agnostically
 //!    (plain `SELECT`s over whatever columns exist) and compares every issue
 //!    row against the JSONL snapshot. An issue is *represented* when the JSONL
 //!    carries equivalent content, or carries a

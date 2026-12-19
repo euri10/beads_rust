@@ -343,8 +343,8 @@ fn snapshot_file(path: &Path) -> Option<McpReadSnapshotFile> {
 ///
 /// Storage is intentionally **not** held open: `fsqlite::Connection` uses
 /// `Rc` internally and therefore cannot satisfy `Send + Sync`.  Each
-/// handler call opens a fresh connection via [`open_read_storage`] or
-/// [`open_storage`] depending on whether the operation may mutate state.
+/// handler call opens a fresh connection via [`Self::open_read_storage`]
+/// for reads or [`Self::with_mutation`] for writes.
 pub struct BeadsState {
     pub db_path: PathBuf,
     pub beads_dir: PathBuf,

@@ -1413,7 +1413,7 @@ fn execute_atomic(
 ///    `fixer_id` = the supplied identifier, and any closure error so
 ///    `br doctor undo` can replay the verbatim backup via its existing
 ///    `WriteFile`-from-backup recovery (the default branch of
-///    [`super::surface::restore_one`] handles any non-rename, non-db
+///    `super::surface::restore_one` handles any non-rename, non-db
 ///    op by restoring the verbatim backup).
 ///
 /// In `dry_run`, no backup is written, no `actions.jsonl` line is

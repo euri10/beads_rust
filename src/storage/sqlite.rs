@@ -7221,7 +7221,7 @@ impl SqliteStorage {
     /// exactly like admission, and never writes (lazy exemption expiry
     /// stays pending for the next enforcement observation). Scoped
     /// capacities report one row per occupied partition, deterministic
-    /// order, capped at [`CAPACITY_SNAPSHOT_PARTITION_LIMIT`] per capacity.
+    /// order, capped at 50 partitions per capacity (`CAPACITY_SNAPSHOT_PARTITION_LIMIT`).
     ///
     /// # Errors
     ///
@@ -10842,7 +10842,7 @@ impl SqliteStorage {
 
     /// Count issues matching the given filters (no LIMIT/OFFSET applied).
     ///
-    /// Runs a `SELECT COUNT(*)` using the same WHERE conditions as [`list_issues`],
+    /// Runs a `SELECT COUNT(*)` using the same WHERE conditions as [`Self::list_issues`],
     /// without ORDER BY, LIMIT, or OFFSET clauses. Used to compute pagination metadata.
     ///
     /// # Errors

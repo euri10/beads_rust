@@ -1840,7 +1840,7 @@ pub enum InheritedOutputMode {
 /// Resolve effective output format while preserving an already-selected outer mode.
 ///
 /// This is used by command wrappers and subcommands that inherit global output
-/// state from an existing [`OutputContext`]. Structured outer modes are carried
+/// state from an existing [`crate::output::OutputContext`]. Structured outer modes are carried
 /// through when no command-specific format was requested, while global quiet
 /// suppresses env-selected machine formats unless the command explicitly
 /// requested one.
@@ -2057,7 +2057,7 @@ pub struct ShowArgs {
 
 #[derive(Subcommand, Debug)]
 pub enum DepCommands {
-    /// Add a dependency: <issue> depends on <depends-on>
+    /// Make the first issue depend on the second
     Add(DepAddArgs),
     /// Bulk import dependency edges from JSONL
     Import(DepImportArgs),

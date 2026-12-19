@@ -3536,7 +3536,7 @@ fn warn_unknown_policy_fields_once(policy_path: &Path, unknown: &[String]) {
 /// We use a hard-coded recursive walk (rather than `serde(flatten)` with
 /// `extras` fields on every struct) so the typed public API stays simple
 /// and the extras maps don't leak into round-trip serialization. Adding
-/// a new canonical field becomes a one-line update in [`PolicyNode`].
+/// a new canonical field becomes a one-line update in `PolicyNode`.
 ///
 /// Returns a sorted, de-duplicated list of dotted paths
 /// (e.g. `["close_policy.require_new_experimental_field"]`). Empty when

@@ -9,7 +9,7 @@
 //!
 //! 1. [`gate_schema_version_downgrade`] — refuses if the on-disk
 //!    `PRAGMA user_version` is newer than the binary's
-//!    [`CURRENT_SCHEMA_VERSION`]. A doctor that doesn't understand the
+//!    [`crate::storage::schema::CURRENT_SCHEMA_VERSION`]. A doctor that doesn't understand the
 //!    schema must not "repair" it.
 //! 2. [`gate_recovery_fingerprint_integrity`] — walks
 //!    the active database family's `.br_recovery/` directory and refuses
