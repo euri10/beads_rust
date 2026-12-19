@@ -287,6 +287,17 @@ impl BlockRunner {
         }
     }
 
+    fn verify_mismatched_index(&self) {
+        // Stage all four rows while leaving history restricted to the two selected IDs.
+        self.git(&["add", "--", ".beads/issues.jsonl"]);
+        let mismatch = self.run(&["sync", "--check"], &[], "check_mismatched_pair");
+        assert_eq!(mismatch.status.code(), Some(6), "{mismatch:?}");
+        assert!(
+            mismatch.stderr.contains("stale or missing history anchor"),
+            "{mismatch:?}"
+        );
+    }
+
     fn prepare_merge(&self) -> (String, String) {
         self.git(&["init", "-q", "-b", "main"]);
         self.git(&["config", "user.name", "README"]);
@@ -520,6 +531,10 @@ fn readme_bash_examples_exit_as_documented() {
                 && run.status.success()
             {
                 runner.verify_selection(selected);
+            }
+            if argv == ["sync", "--check"] && run.status.success() {
+                assert!(run.stdout.contains("Export pair is valid"), "{run:?}");
+                runner.verify_mismatched_index();
             }
             if argv.first() == Some(&"init") {
                 runner.initialized = runner.initialized || run.status.success();
