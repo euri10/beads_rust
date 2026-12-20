@@ -2658,15 +2658,13 @@ fn e2e_show_json_exposes_acceptance_items() {
     );
 }
 
-/// A namespace sidecar the engine refuses for a reason the mode preflight
-/// cannot see — an extra hard link here; a foreign owner takes the same engine
-/// path — used to surface as the bare `unable to open database file:
-/// '<sidecar>'` on the lock-free read lane and on the pending-saga gate that
-/// precedes every writable open, while only the writable open itself carried
-/// the explanation. Every lane must name the cause and leave the family alone.
+/// Snapshot capture rejects extra links before the engine sees them. Both
+/// refusals must explain the cause and leave the original family alone.
 #[cfg(unix)]
 #[test]
 fn e2e_engine_sidecar_refusal_is_explained_on_every_open_lane() {
+    use std::os::unix::fs::MetadataExt;
+
     let _log = common::test_log("e2e_engine_sidecar_refusal_is_explained_on_every_open_lane");
     let workspace = BrWorkspace::new();
     let init = run_br(&workspace, ["init", "--prefix", "ns"], "init");
@@ -2676,6 +2674,18 @@ fn e2e_engine_sidecar_refusal_is_explained_on_every_open_lane() {
     let alias = workspace.root.join("gate-alias");
     fs::hard_link(&gate, &alias).unwrap();
     let before = namespace_family_bytes(&workspace);
+    let original = fs::metadata(&gate).unwrap();
+    let assert_links = |other: &std::path::Path| {
+        for path in [&alias, other] {
+            let metadata = fs::metadata(path).unwrap();
+            assert_eq!(
+                (metadata.dev(), metadata.ino()),
+                (original.dev(), original.ino())
+            );
+            assert_eq!(metadata.nlink(), 2);
+            assert_eq!(fs::read(path).unwrap(), before["beads.db-fsqlite-ns-gate"]);
+        }
+    };
 
     for (args, label) in [
         (vec!["count", "--json"], "count_read_lane"),
@@ -2686,14 +2696,40 @@ fn e2e_engine_sidecar_refusal_is_explained_on_every_open_lane() {
         ),
         (vec!["count"], "count_read_lane_text"),
     ] {
+        let (exit, code, cause) = if args[0] == "create" {
+            (7, "CONFIG_ERROR", "fsqlite refused its namespace sidecar")
+        } else {
+            (
+                6,
+                "SYNC_CONFLICT",
+                "Refusing unsafe fsqlite namespace sidecar",
+            )
+        };
+        let json = args.contains(&"--json");
         let run = run_br(&workspace, args, label);
-        assert!(!run.status.success(), "{label}: {run:?}");
-        let text = format!("{}\n{}", run.stdout, run.stderr);
+        assert_eq!(run.status.code(), Some(exit), "{label}: {run:?}");
+        let text = if json {
+            let report: Value = serde_json::from_str(&run.stdout).unwrap();
+            assert_eq!(report["error"]["code"], code, "{label}: {run:?}");
+            report["error"]["message"].as_str().unwrap().to_owned()
+        } else {
+            run.stderr
+                .lines()
+                .find(|line| line.starts_with("Error: "))
+                .unwrap()
+                .to_owned()
+        };
+        assert!(text.contains(cause), "{label}: {run:?}");
         assert!(
-            text.contains("fsqlite refused its namespace sidecar"),
-            "{label} must explain the refusal: {run:?}"
+            text.contains("beads.db-fsqlite-ns-gate"),
+            "{label}: {run:?}"
         );
         assert!(text.contains("has 2 hard links"), "{label}: {run:?}");
+        assert!(text.contains("requires exactly one"), "{label}: {run:?}");
+        assert!(
+            text.contains("owner resolve the extra links"),
+            "{label}: {run:?}"
+        );
         assert!(
             text.contains("Database integrity remains unverified"),
             "{label}: {run:?}"
@@ -2703,19 +2739,27 @@ fn e2e_engine_sidecar_refusal_is_explained_on_every_open_lane() {
             "{label}: sidecar repairs require an idle workspace: {run:?}"
         );
         assert!(
-            !text.contains("unable to open database file"),
+            !run.stdout.contains("unable to open database file")
+                && !run.stderr.contains("unable to open database file"),
             "{label} must not surface the bare engine error: {run:?}"
         );
+        assert_namespace_family_preserved(&workspace, &before, false);
+        assert_links(&gate);
     }
-    assert_namespace_family_preserved(&workspace, &before, false);
 
     // Keep both links to the rejected inode, then install a private copy of
     // its bytes at the live path to establish the valid single-link control.
     let retained_gate = workspace.root.join("retained-original-namespace-gate");
     fs::rename(&gate, &retained_gate).unwrap();
     fs::copy(&retained_gate, &gate).unwrap();
-    assert!(alias.is_file());
+    assert_eq!(fs::metadata(&gate).unwrap().nlink(), 1);
     assert_eq!(fs::read(&gate).unwrap(), fs::read(&retained_gate).unwrap());
     let count = run_br(&workspace, ["count", "--json"], "count_after_private_copy");
     assert!(count.status.success(), "{count:?}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&count.stdout).unwrap()["count"],
+        0
+    );
+    assert_eq!(fs::metadata(&gate).unwrap().nlink(), 1);
+    assert_links(&retained_gate);
 }

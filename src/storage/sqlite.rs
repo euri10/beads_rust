@@ -19580,6 +19580,13 @@ fn absent_namespace_sidecar_suffixes(_db_path: &Path) -> Vec<&'static str> {
     Vec::new()
 }
 
+#[cfg(unix)]
+fn namespace_link_refusal(links: u64) -> String {
+    format!(
+        "has {links} hard links and the engine requires exactly one. Database integrity remains unverified. Have the workspace owner resolve the extra links while no br process is using the workspace"
+    )
+}
+
 /// Which namespace sidecar, if any, an engine `CannotOpen` path names.
 #[cfg(unix)]
 fn namespace_sidecar_suffix_of(db_path: &Path, failed_path: &Path) -> Option<&'static str> {
@@ -19625,9 +19632,9 @@ fn explain_engine_open_error(
             }
             if metadata.nlink() != 1 {
                 return BeadsError::Config(format!(
-                    "fsqlite refused its namespace sidecar {} because it has {} hard links and the engine requires exactly one. Database integrity remains unverified. Have the workspace owner resolve the extra links while no br process is using the workspace",
+                    "fsqlite refused its namespace sidecar {} because it {}",
                     path.display(),
-                    metadata.nlink(),
+                    namespace_link_refusal(metadata.nlink()),
                 ));
             }
             if mode & 0o077 != 0 {
@@ -19866,13 +19873,22 @@ fn capture_read_snapshot_family(path: &Path) -> Result<Vec<ReadSnapshotMember>> 
                     &member_path,
                     metadata,
                 )?;
-                if (!shared && metadata.uid() != effective_uid()) || metadata.nlink() != 1 {
+                if metadata.nlink() != 1 {
                     return Err(BeadsError::SyncConflict {
                         message: format!(
-                            "Refusing unsafe fsqlite namespace sidecar {}: uid {} and {} hard links; expected current uid {} and exactly one link",
+                            "Refusing unsafe fsqlite namespace sidecar {} (uid {}) because it {}",
                             member_path.display(),
                             metadata.uid(),
-                            metadata.nlink(),
+                            namespace_link_refusal(metadata.nlink()),
+                        ),
+                    });
+                }
+                if !shared && metadata.uid() != effective_uid() {
+                    return Err(BeadsError::SyncConflict {
+                        message: format!(
+                            "Refusing unsafe fsqlite namespace sidecar {}: uid {} differs from current uid {}",
+                            member_path.display(),
+                            metadata.uid(),
                             effective_uid(),
                         ),
                     });
