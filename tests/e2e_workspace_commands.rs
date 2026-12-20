@@ -651,6 +651,66 @@ fn assert_no_db_pending_probe_skipped(doctor: &BrRun) {
 
 #[cfg(any(unix, windows))]
 #[test]
+fn e2e_list_rejects_another_tracker_under_a_live_namespace() {
+    let workspace = BrWorkspace::new();
+    let other = BrWorkspace::new();
+    for (tracker, title) in [(&workspace, "Original row"), (&other, "Foreign row")] {
+        let init = run_br(tracker, ["init", "--prefix", "ns"], "init");
+        assert!(init.status.success(), "{init:?}");
+        let create = run_br(tracker, ["create", title, "--json"], "create");
+        assert!(create.status.success(), "{create:?}");
+    }
+
+    let database = workspace.root.join(".beads/beads.db");
+    let live = Connection::open(database.to_string_lossy().into_owned()).unwrap();
+    live.query_row("SELECT count(*) FROM issues").unwrap();
+    let args = ["list", "--json", "--no-auto-import", "--no-auto-flush"];
+    let matched = run_br(&workspace, args, "matched");
+    assert!(matched.status.success(), "{matched:?}");
+    assert_eq!(
+        parse_list_issues(&matched.stdout)[0]["title"],
+        "Original row"
+    );
+
+    let displaced = workspace.root.join("displaced.db");
+    fs::rename(&database, &displaced).unwrap();
+    fs::copy(other.root.join(".beads/beads.db"), &database).unwrap();
+    let before = namespace_family_bytes(&workspace);
+    let original = fs::read(&displaced).unwrap();
+    assert!(before["beads.db"] != original);
+    let list = run_br(&workspace, args, "foreign");
+    assert!(!list.status.success(), "returned foreign data: {list:?}");
+    assert!(
+        list.stdout.contains("unable to open database file"),
+        "{list:?}"
+    );
+    assert_namespace_family_preserved(&workspace, &before, false);
+    assert_eq!(fs::read(displaced).unwrap(), original);
+    drop(live);
+    let idle = run_br(&workspace, args, "idle");
+    assert!(idle.status.success(), "{idle:?}");
+    assert_eq!(parse_list_issues(&idle.stdout)[0]["title"], "Foreign row");
+}
+
+// A writer can also hit the legacy-peer probe when the displaced opener
+// no longer participates in the WAL at the stable path (beads_rust-ccetp).
+#[cfg(any(unix, windows))]
+fn assert_foreign_namespace_refused(run: &BrRun) {
+    assert!(
+        !run.status.success(),
+        "foreign namespace must refuse: {run:?}"
+    );
+    let refusal = format!("{}{}", run.stdout, run.stderr);
+    assert!(
+        refusal.contains("unable to open database file")
+            || refusal
+                .contains("is open in another process by an older, incompatible fsqlite engine"),
+        "expected an engine refusal to join the foreign generation: {run:?}"
+    );
+}
+
+#[cfg(any(unix, windows))]
+#[test]
 fn e2e_doctor_namespace_identity_detects_displaced_main_without_mutating_family() {
     let _log = common::test_log("e2e_doctor_namespace_identity_displaced_main");
     let workspace = BrWorkspace::new();
@@ -686,24 +746,7 @@ fn e2e_doctor_namespace_identity_detects_displaced_main_without_mutating_family(
         ["list", "--json", "--no-auto-import", "--no-auto-flush"],
         "foreign_namespace_open",
     );
-    assert!(
-        !list.status.success(),
-        "foreign namespace must refuse: {list:?}"
-    );
-    // FrankenSQLite 0.4.8 reports this live foreign generation in one of two
-    // ways. The identity-bound CannotOpen is the intended diagnosis; with the
-    // bd-sz9j5 legacy-peer probe, the same live 0.4.x opener holding the
-    // displaced inode is seen without main-file or `-shm` participation at
-    // the stable path and refused as IncompatiblePeerEngine ("older ...
-    // (0.3.x)"), which misnames the peer (beads_rust-ccetp). Both are
-    // refusals to join; the family must still be byte-identical below.
-    let refusal = format!("{}{}", list.stdout, list.stderr);
-    assert!(
-        refusal.contains("unable to open database file")
-            || refusal
-                .contains("is open in another process by an older, incompatible fsqlite engine"),
-        "expected an engine refusal to join the foreign generation: {list:?}"
-    );
+    assert_foreign_namespace_refused(&list);
     assert_namespace_family_preserved(&workspace, &before, false);
 
     for label in ["diagnose_foreign_family", "diagnose_foreign_family_again"] {
@@ -726,9 +769,18 @@ fn e2e_doctor_namespace_identity_detects_displaced_main_without_mutating_family(
         assert_namespace_family_preserved(&workspace, &before, false);
     }
 
+    let write = run_br(
+        &workspace,
+        ["create", "Refused write", "--json"],
+        "foreign_namespace_write",
+    );
+    assert_foreign_namespace_refused(&write);
+    assert_namespace_family_preserved(&workspace, &before, false);
+    assert_eq!(fs::read(&displaced).unwrap(), before["beads.db"]);
+
     // Removing the live opener changes the engine's admission decision, not
     // the diagnosis evidence. Doctor must still report the quiescent mismatch
-    // without rebinding it; an ordinary CLI open may then legitimately rebind.
+    // without rebinding it. Only a writable open may then rebind.
     // Closing the real opener may settle its own sidecars, so the quiescent
     // phase compares against the family as that close left it.
     drop(live_opener);
@@ -750,12 +802,16 @@ fn e2e_doctor_namespace_identity_detects_displaced_main_without_mutating_family(
         ["list", "--json", "--no-auto-import", "--no-auto-flush"],
         "quiescent_namespace_open",
     );
-    assert!(
-        list.status.success(),
-        "current engine rebind failed: {list:?}"
-    );
+    assert!(list.status.success(), "idle snapshot failed: {list:?}");
     let listed: Value = serde_json::from_str(&list.stdout).unwrap();
     assert_eq!(listed["issues"][0]["title"], "Retained issue");
+    assert_namespace_family_preserved(&workspace, &before, false);
+    let write = run_br(
+        &workspace,
+        ["create", "Admitted write", "--json"],
+        "quiescent_namespace_write",
+    );
+    assert!(write.status.success(), "{write:?}");
     let rebound = run_br(&workspace, ["doctor", "--json"], "rebound_namespace");
     assert_eq!(namespace_check(&rebound)["details"]["state"], "matched");
     assert_eq!(fs::read(&displaced).unwrap(), before["beads.db"]);

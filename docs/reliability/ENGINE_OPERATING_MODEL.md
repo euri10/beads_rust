@@ -292,6 +292,13 @@ checks, and runtime schema attestation must finish before query execution.
 A shared lock on `.write.lock` would still exclude writers and is not an
 appropriate read policy.
 
+Tracker queries and external capability reads check the original namespace
+against the open main file before copying. A private copy cannot carry the
+original locks. If a namespace record names a different file, the engine must
+prove that no live opener owns it. If only the use file survives, the reader
+checks that file directly for a live lock. These nonblocking checks release
+their locks before copying. The reader then verifies the source family again.
+
 Private snapshot admission must also validate surviving namespace transition
 evidence. A missing `-fsqlite-ns-gate` must not make the engine ignore an
 unfinished ledger in `-fsqlite-ns-use`. Before opening the captured family or
@@ -527,10 +534,11 @@ New JSONL export files in the selected database's directory are finalized
 through their retained descriptors at `0660` after both namespace sidecars
 pass the trusted-group policy. This preserves sharing across atomic exports;
 external exports and private candidates retain the owner-only default.
-Private read snapshots validate and admit the original namespace before
-copying and keep it bound through recovery; private candidates keep the
-single-UID policy. This mechanism targets br's sequential single-writer
-tracker operations, not the engine's owner-only `.fsqlite-shm` MVCC transport.
+Private query snapshots check the original namespace before copying.
+Recovery of a missing WAL index retains its source binding through recovery.
+Private candidates keep the single-UID policy. This mechanism targets br's
+sequential single-writer tracker operations. The engine's `.fsqlite-shm` MVCC
+transport remains owner-only.
 
 The engine must include the trusted-group namespace implementation; an older
 linked engine cannot gain cross-UID support from permissions or environment
@@ -633,9 +641,9 @@ files but `--include-db` copies only the classic SQLite family.
 Recovery artifacts are never removed automatically; `br doctor --repair`
 offers to quarantine only the aged ones. Removal is an operator decision.
 
-FrankenSQLite 0.3.16 can rebind a copied namespace record to the current inode
-when no live opener owns that generation, including on its read-only open
-path. With a live generation lease, a mismatched inode remains refused.
+FrankenSQLite 0.5.1 can read a quiescent copied namespace without rewriting
+the record. Only a writable open may rebind it to the current inode.
+With a live generation lease, a mismatched inode remains refused.
 Doctor checks the existing record through strictly read-only namespace
 admission before this fallback can run. On mismatch or unavailable evidence,
 it skips live database probes, reports pending-merge state as unknown, and

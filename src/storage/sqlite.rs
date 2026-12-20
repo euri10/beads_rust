@@ -1732,17 +1732,22 @@ pub(crate) struct CapturedReadOnlySnapshot {
 }
 
 impl CapturedReadOnlySnapshot {
-    /// Verify the private bytes before namespace admission or any engine open,
-    /// then apply the same strict read-only admission as ordinary observational
-    /// storage. WAL index recovery, when required, operates only on another
-    /// private copy and retains its own lifetime.
-    pub(crate) fn open(self) -> Result<Option<SqliteStorage>> {
+    fn verified_path(&self) -> Result<PathBuf> {
         let copy_path = self.directory.path().join("snapshot.db");
         for copy in &self.copies {
             copy.verify(&copy_path)?;
         }
         #[cfg(any(unix, windows))]
         admit_private_snapshot_namespace(&self.directory)?;
+        Ok(copy_path)
+    }
+
+    /// Verify the private bytes before namespace admission or any engine open,
+    /// then apply the same strict read-only admission as ordinary observational
+    /// storage. WAL index recovery, when required, operates only on another
+    /// private copy and retains its own lifetime.
+    pub(crate) fn open(self) -> Result<Option<SqliteStorage>> {
+        let copy_path = self.verified_path()?;
         let mut storage = SqliteStorage::open_current_read_only(&copy_path)?;
         if let Some(storage) = storage.as_mut()
             && storage.read_snapshot_dir.is_none()
@@ -3140,10 +3145,16 @@ impl SqliteStorage {
         {
             return Ok(None);
         }
+        Self::capture_query_snapshot(path).map(Some)
+    }
+
+    // Both tracker and external capability queries need live generation
+    // admission. Diagnostic copies may run under exclusive migration locks.
+    fn capture_query_snapshot(path: &Path) -> Result<CapturedReadOnlySnapshot> {
         let directory = tempfile::tempdir()?;
         let copy_path = directory.path().join("snapshot.db");
         let mut family = capture_read_snapshot_family(path)?;
-        if family.first().is_none_or(|member| member.source.is_none()) {
+        let Some(main) = family.first().and_then(|member| member.source.as_ref()) else {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
                 format!(
@@ -3152,7 +3163,9 @@ impl SqliteStorage {
                 ),
             )
             .into());
-        }
+        };
+        #[cfg(any(unix, windows))]
+        check_query_namespace(path, &main.file, &family)?;
         for member in &mut family {
             member.copy_to_unverified(&copy_path)?;
         }
@@ -3167,7 +3180,7 @@ impl SqliteStorage {
                 digest: member.digest,
             })
             .collect();
-        Ok(Some(CapturedReadOnlySnapshot { directory, copies }))
+        Ok(CapturedReadOnlySnapshot { directory, copies })
     }
 
     fn open_current_read_only_inner(path: &Path, allow_snapshot: bool) -> Result<Option<Self>> {
@@ -19880,6 +19893,52 @@ fn capture_read_snapshot_family(path: &Path) -> Result<Vec<ReadSnapshotMember>> 
         .collect()
 }
 
+/// A copy has no live locks. Check the original namespace against the pinned
+/// main descriptor between the two source witnesses, as in the read-only
+/// pager. Never publish an identity or hold the gate during copying.
+#[cfg(any(unix, windows))]
+fn check_query_namespace(
+    path: &Path,
+    main: &std::fs::File,
+    family: &[ReadSnapshotMember],
+) -> Result<()> {
+    use fsqlite_vfs::{FileIdentity, NamespaceOpenIntent, PendingNamespaceOpen};
+
+    let path = std::path::absolute(path)?;
+    let source = |suffix| {
+        family
+            .iter()
+            .find(|member| member.suffix == suffix)
+            .and_then(|member| member.source.as_ref())
+    };
+    // The engine skips both records if the gate is missing. A remaining
+    // use file can still be locked by the old opener.
+    if source("-fsqlite-ns-gate").is_none()
+        && let Some(ledger) = source("-fsqlite-ns-use")
+    {
+        return match ledger.file.try_lock() {
+            Ok(()) => Ok(ledger.file.unlock()?),
+            Err(std::fs::TryLockError::WouldBlock) => Err(FrankenError::CannotOpen { path }.into()),
+            Err(std::fs::TryLockError::Error(error)) => Err(error.into()),
+        };
+    }
+
+    let identity = FileIdentity::from_file(main)?
+        .ok_or_else(|| FrankenError::CannotOpen { path: path.clone() })?;
+    match PendingNamespaceOpen::begin(&path, NamespaceOpenIntent::ReadOnlyExisting)
+        .and_then(|pending| pending.bind(identity))
+    {
+        Ok(_) => Ok(()),
+        Err(FrankenError::CannotOpen { .. }) => {
+            // A copied record is admissible only without a live owner. The
+            // private ledger check still rejects unfinished transitions.
+            PendingNamespaceOpen::begin_read_only_without_records(&path)?;
+            Ok(())
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
 fn verify_read_snapshot_family(family: &mut [ReadSnapshotMember]) -> Result<()> {
     for member in family {
         member.verify_source()?;
@@ -21728,12 +21787,8 @@ fn query_external_project_capabilities(
             db_path.display()
         )));
     }
-    let snapshot_dir = tempfile::tempdir()?;
-    let snapshot_path = snapshot_dir.path().join("snapshot.db");
-    copy_database_family_read_snapshot(db_path, &snapshot_path)?;
-    #[cfg(any(unix, windows))]
-    admit_private_snapshot_namespace(&snapshot_dir)?;
-    let conn = open_existing_read_only_connection(&snapshot_path)?;
+    let snapshot = SqliteStorage::capture_query_snapshot(db_path)?;
+    let conn = open_existing_read_only_connection(&snapshot.verified_path()?)?;
     let labels: Vec<String> = capabilities
         .iter()
         .map(|cap| format!("provides:{cap}"))
@@ -41258,6 +41313,81 @@ required_fields:
             verify_read_snapshot_family(&mut live_family).unwrap();
             next_authority.verify_database_authority().unwrap();
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn orphan_use_probe_unlocks_even_with_an_inherited_descriptor() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("snapshot.db");
+        seed_closed_database(&path, "bd-orphan");
+        fs::rename(
+            database_sidecar_path(&path, "-fsqlite-ns-gate"),
+            temp.path().join("saved-gate"),
+        )
+        .unwrap();
+        let family = capture_read_snapshot_family(&path).unwrap();
+        let ledger = family
+            .iter()
+            .find(|m| m.suffix == "-fsqlite-ns-use")
+            .unwrap();
+        let inherited = ledger.source.as_ref().unwrap().file.try_clone().unwrap();
+        check_query_namespace(&path, &family[0].source.as_ref().unwrap().file, &family).unwrap();
+        drop(family);
+
+        let reader = SqliteStorage::open_current_read_only_snapshot(&path)
+            .unwrap()
+            .unwrap();
+        assert!(reader.get_issue("bd-orphan").unwrap().is_some());
+        drop(inherited);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn external_capabilities_refuse_a_different_live_generation() {
+        let temp = TempDir::new().unwrap();
+        let path = temp.path().join("external.db");
+        seed_closed_database(&path, "bd-original");
+        let replacement = temp.path().join("replacement.db");
+        let mut other = SqliteStorage::open(&replacement).unwrap();
+        let now = Utc::now();
+        let mut issue = make_issue("bd-other", "Provider", Status::Closed, 2, None, now, None);
+        issue.closed_at = Some(now);
+        other.create_issue(&issue, "tester").unwrap();
+        other
+            .add_label("bd-other", "provides:proof", "tester")
+            .unwrap();
+        other
+            .conn
+            .execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            .unwrap();
+        drop(other);
+
+        let live = Connection::open(path.to_string_lossy().into_owned()).unwrap();
+        live.query_row("SELECT count(*) FROM issues").unwrap();
+        let caps = HashSet::from(["proof".to_string()]);
+        let query = || query_external_project_capabilities(&path, &caps);
+        assert!(query().unwrap().is_empty());
+        fs::rename(&path, temp.path().join("displaced.db")).unwrap();
+        fs::copy(&replacement, &path).unwrap();
+        for missing_gate in [false, true] {
+            if missing_gate {
+                fs::rename(
+                    database_sidecar_path(&path, "-fsqlite-ns-gate"),
+                    temp.path().join("retained-gate"),
+                )
+                .unwrap();
+            }
+            let before = directory_bytes_and_modes(temp.path());
+            let error = query().expect_err("must not satisfy a dependency from another tracker");
+            assert!(
+                matches!(error, BeadsError::Database(FrankenError::CannotOpen { .. })),
+                "missing_gate={missing_gate}: {error}"
+            );
+            assert_eq!(directory_bytes_and_modes(temp.path()), before);
+        }
+        drop(live);
+        assert_eq!(query().unwrap(), caps);
     }
 
     #[cfg(unix)]
